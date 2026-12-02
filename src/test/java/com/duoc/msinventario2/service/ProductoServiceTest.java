@@ -2,6 +2,7 @@ package com.duoc.msinventario2.service;
 
 import com.duoc.msinventario2.exception.ProductoNoEncontradoException;
 import com.duoc.msinventario2.model.Producto;
+import com.duoc.msinventario2.observabilidad.InventarioMetricas;
 import com.duoc.msinventario2.repository.ProductoRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,9 @@ class ProductoServiceTest {
 
     @Mock
     private ProductoRepository repository;
+
+    @Mock
+    private InventarioMetricas metricas;
 
     @InjectMocks
     private ProductoService service;
@@ -84,6 +88,7 @@ class ProductoServiceTest {
 
         assertThat(creado.getId()).isEqualTo(1L);
         verify(repository).save(nuevo);
+        verify(metricas).productoCreado();
     }
 
     @Test
@@ -94,6 +99,7 @@ class ProductoServiceTest {
         service.eliminar(7L);
 
         verify(repository).deleteById(7L);
+        verify(metricas).productoEliminado();
     }
 
     @Test
@@ -103,5 +109,6 @@ class ProductoServiceTest {
 
         assertThatThrownBy(() -> service.eliminar(7L))
                 .isInstanceOf(ProductoNoEncontradoException.class);
+        verify(metricas).productoNoEncontrado();
     }
 }
