@@ -1,0 +1,138 @@
+# EP3 · Parte 1 – Observabilidad y despliegue orquestado
+
+> Responsable: **Jaime Barrales** · Indicadores: **IE1** (monitoreo y logging), **IE2** (despliegue orquestado con observabilidad automatizada), **IE3** (dashboard con métricas clave en CI/CD)
+
+## Arquitectura
+
+```mermaid
+flowchart LR
+    subgraph CI["GitHub Actions (pipeline CI/CD)"]
+        T["Run Tests<br/>JaCoCo"] --> B["Build + Docker<br/>(commit en la imagen)"]
+        B --> K["Deploy Kubernetes<br/>desplegar-k8s.sh"]
+        K --> V["verificar-observabilidad.sh"]
+        V --> M["publicar-metricas-cicd.sh"]
+    end
+    subgraph NS1["namespace inventario"]
+        P1["pod msinventario"]
+        P2["pod msinventario"]
+    end
+    subgraph NS2["namespace monitoreo"]
+        PR["Prometheus<br/>+ reglas de alerta"]
+        PG["Pushgateway"]
+        A["Alloy"]
+        LK["Loki"]
+        G["Grafana<br/>dashboard msinventario"]
+    end
+    K --> NS1
+    K --> NS2
+    P1 & P2 -- "/actuator/prometheus" --> PR
+    P1 & P2 -- "logs JSON (stdout)" --> A --> LK
+    M -- "cobertura, tiempo de despliegue" --> PG --> PR
+    PR --> G
+    LK --> G
+```
+
+## IE1 – Herramientas de monitoreo y logging
+
+| Herramienta | Qué hace | Archivo |
+|---|---|---|
+| **Micrometer + Actuator** | La app expone métricas en `/actuator/prometheus`: peticiones HTTP por código/URI/latencia (histograma), CPU, memoria JVM, GC, hilos y métricas de negocio | `pom.xml`, `application.properties`, `observabilidad/InventarioMetricas.java` |
+| **Logs estructurados (JSON ECS)** | Cada línea de log es JSON con nivel, logger y `requestId` | `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` (Dockerfile, ConfigMap) |
+| **X-Request-Id** | Cada petición recibe un id (o reutiliza el de nginx) que aparece en todos sus logs y en la respuesta | `observabilidad/RequestIdFilter.java`, `nginx/nginx.conf` |
+| **Prometheus** | Descubre los pods automáticamente (`kubernetes_sd`) y guarda las métricas cada 15 s | `k8s/monitoreo/prometheus.yaml`, `config/prometheus.yml` |
+| **Reglas de alerta** | Detectan anomalías: pod caído, sin réplicas, >5 % de errores 5xx, latencia p95 > 1 s, heap > 85 %, CPU > 80 %, reinicios, cobertura < 70 % | `config/alertas.yml` |
+| **Grafana Alloy + Loki** | Alloy lee los logs de los pods vía API de Kubernetes, extrae `level` y `requestId`, y los guarda en Loki | `alloy.yaml`, `loki.yaml`, `config/config.alloy` |
+| **Grafana** | Visualiza métricas y logs; datasources y dashboard se cargan desde el repo | `grafana.yaml`, `config/grafana-*.yaml` |
+
+**Métricas de negocio propias** (`/actuator/prometheus`):
+
+| Métrica | Significado |
+|---|---|
+| `inventario_productos_creados_total` / `_eliminados_total` | Operaciones exitosas |
+| `inventario_productos_no_encontrados_total` | Búsquedas de productos inexistentes (404) |
+| `inventario_productos`, `inventario_stock_unidades` | Estado actual del inventario |
+| `inventario_build_info{commit, version}` | Qué commit corre en cada pod (trazabilidad) |
+
+**Simulación de anomalías** (solo con `SIMULACION_HABILITADA=true`, activo en el entorno simulado):
+`GET /api/simulacion/error` responde 500 y `GET /api/simulacion/lento?ms=1500` responde lento. Sirven para demostrar que suben los paneles de errores/latencia y se disparan las alertas.
+
+## IE2 – Despliegue orquestado con observabilidad automatizada
+
+El job **Deploy Kubernetes (kind) + Observabilidad** se ejecuta en cada push a `main` (o manualmente con *Run workflow*):
+
+1. Crea el clúster, carga la imagen exacta del commit.
+2. `scripts/desplegar-k8s.sh`: aplica `k8s/monitoreo` (Prometheus, Grafana, Loki, Alloy, Pushgateway) y la app, anota el Deployment con commit/run, **mide el tiempo de despliegue**.
+3. Prueba de humo y escalado a 3 réplicas (Prometheus detecta los pods nuevos solo).
+4. `scripts/verificar-observabilidad.sh`: genera tráfico (OK, 400, 404, 500) y **comprueba automáticamente** que Prometheus lee todos los pods, que hay métricas de uso/errores/recursos/negocio, que el commit desplegado es el correcto, que las alertas están cargadas, que Loki recibe logs (incluidos ERROR y el `requestId`) y que el dashboard existe. **Si algo falla, el pipeline falla.**
+5. `scripts/publicar-metricas-cicd.sh`: envía cobertura, tiempo de despliegue, duración del pipeline y resultado de cada quality gate al Pushgateway.
+6. Toma una captura del dashboard con Chrome headless y sube todo como artefacto **`evidencia-observabilidad`**.
+
+El job **Deploy Nube** hace lo mismo en un clúster real cuando existe el secreto `KUBECONFIG_B64`.
+
+Antes de construir, el job **Validar Monitoreo** revisa con `promtool` la configuración y las alertas, con `kubeconform` todos los manifiestos y que el dashboard tenga los paneles obligatorios.
+
+### Configurar el clúster en la nube (una vez)
+
+Opción recomendada para AWS Academy: **k3s en una instancia EC2** (Kubernetes certificado, liviano).
+
+1. Crear una EC2 Ubuntu `t3.medium` (2 vCPU, 4 GB), abrir en el Security Group el puerto **6443** (API de Kubernetes) y 22.
+2. Instalar k3s (agregando la IP pública al certificado):
+   ```bash
+   curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--tls-san <IP_PUBLICA>" sh -
+   sudo cat /etc/rancher/k3s/k3s.yaml | sed "s/127.0.0.1/<IP_PUBLICA>/" | base64 -w0
+   ```
+3. En GitHub: *Settings → Secrets and variables → Actions*: secreto **`KUBECONFIG_B64`** con la salida anterior y (opcional) **`GRAFANA_ADMIN_PASSWORD`**.
+4. Hacer pública la imagen: *GitHub → Packages → msinventario → Package settings → Change visibility → Public* (el clúster la descarga desde GHCR sin credenciales).
+5. Ejecutar el pipeline (push a `main` o *Run workflow*).
+
+> Con EKS, AKS o GKE funciona igual: solo cambia cómo se obtiene el kubeconfig. Con AWS Academy, las credenciales del Learner Lab expiran cada 4 horas; por eso k3s con kubeconfig propio es más simple.
+
+### Ver Grafana y Prometheus
+
+```bash
+kubectl -n monitoreo port-forward svc/grafana 3000:3000      # http://localhost:3000  (dashboard de inicio)
+kubectl -n monitoreo port-forward svc/prometheus 9090:9090   # http://localhost:9090/alerts
+```
+
+Para dejar Grafana visible desde internet en la EC2: `kubectl -n monitoreo patch svc grafana -p '{"spec":{"type":"NodePort","ports":[{"port":3000,"nodePort":30300}]}}'` y abrir el puerto 30300 en el Security Group (los anónimos solo pueden ver, no editar).
+
+## IE3 – Dashboard "msinventario – Observabilidad y CI/CD"
+
+Archivo: `k8s/monitoreo/config/dashboards/msinventario.json` (versionado, validado en el pipeline y cargado automáticamente).
+
+| Sección | Paneles | Fuente |
+|---|---|---|
+| **Pipeline CI/CD** | Cobertura de pruebas, **tiempo de despliegue**, duración total del pipeline, último despliegue, resultado de cada quality gate, historial, versión/commit por pod | Pushgateway (enviado por el pipeline) + `inventario_build_info` |
+| **Disponibilidad** | Réplicas activas, % de disponibilidad, % de peticiones exitosas (SLI), alertas activas | Prometheus (`up`, `ALERTS`) |
+| **Tráfico, errores y latencia** | Peticiones/s por código, tasa de errores 4xx/5xx, latencia p50/p95/p99, total de errores 5xx/4xx, logs ERROR/WARN | Prometheus + Loki |
+| **Uso de recursos** | **CPU** por pod, **memoria** heap/no-heap, hilos, pausas de GC | Prometheus (Micrometer) |
+| **Negocio** | Productos, stock, operaciones por segundo | Métricas propias |
+| **Logs** | Errores y advertencias; búsqueda por `requestId` | Loki |
+
+Además, cada despliegue aparece como **anotación** (línea vertical) en los gráficos, para relacionar un cambio con su efecto.
+
+## Cómo probarlo localmente
+
+```bash
+./mvnw clean verify                                   # incluye ObservabilidadIntegracionTest
+LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs ./mvnw spring-boot:run
+curl -s localhost:8080/actuator/prometheus | grep inventario_
+curl -s localhost:8080/actuator/info
+```
+
+Con kind y kubectl:
+
+```bash
+kind create cluster --name inventario
+docker build -t msinventario:local . && kind load docker-image msinventario:local --name inventario
+IMAGE=msinventario TAG=local bash scripts/desplegar-k8s.sh
+bash scripts/verificar-observabilidad.sh
+```
+
+## Evidencias a adjuntar en la entrega
+
+- [ ] Captura del job *Validar Monitoreo* en verde.
+- [ ] Resumen del job *Deploy Kubernetes (kind) + Observabilidad*: tabla "Verificación de observabilidad" y "Métricas del pipeline".
+- [ ] `dashboard-grafana.png` del artefacto `evidencia-observabilidad`.
+- [ ] Captura de Grafana en la nube y de `http://localhost:9090/alerts` con una alerta disparada (usar `/api/simulacion/error` en un bucle).
+- [ ] Captura de logs en Grafana filtrando por un `requestId`.
