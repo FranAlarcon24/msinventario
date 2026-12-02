@@ -1,0 +1,49 @@
+# =============================================================================
+# Stack de observabilidad del microservicio (EP3)
+#
+#   msinventario (pods) ──métricas /actuator/prometheus──> Prometheus ──┐
+#   msinventario (pods) ──logs JSON (stdout)──> Alloy ──> Loki ────────┼─> Grafana (dashboard)
+#   Pipeline CI/CD ──cobertura, tiempo de despliegue──> Pushgateway ───┘
+#
+# Uso:  kubectl apply -k k8s/monitoreo
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: monitoreo
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: monitoreo
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - prometheus.yaml
+  - pushgateway.yaml
+  - loki.yaml
+  - alloy.yaml
+  - grafana.yaml
+
+# Las configuraciones viven como archivos versionados en el repositorio y se
+# convierten en ConfigMaps. Si cambia un archivo, cambia el hash del nombre y
+# Kubernetes reinicia el pod que lo usa (la configuración nunca queda desfasada).
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml=config/prometheus.yml
+      - alertas.yml=config/alertas.yml
+  - name: loki-config
+    files:
+      - loki.yaml=config/loki.yaml
+  - name: alloy-config
+    files:
+      - config.alloy=config/config.alloy
+  - name: grafana-provisioning
+    files:
+      - datasources.yaml=config/grafana-datasources.yaml
+      - dashboards.yaml=config/grafana-dashboards.yaml
+  - name: grafana-dashboards
+    files:
+      - msinventario.json=config/dashboards/msinventario.json

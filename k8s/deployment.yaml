@@ -23,6 +23,11 @@ spec:
       labels:
         app.kubernetes.io/name: msinventario
         app.kubernetes.io/part-of: inventario
+      # Prometheus descubre los pods con estas anotaciones y lee sus métricas
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /actuator/prometheus
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
