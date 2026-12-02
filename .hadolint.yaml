@@ -1,0 +1,8 @@
+# Hadolint: buenas prácticas y seguridad del Dockerfile (CIS Docker Benchmark).
+# El pipeline falla con cualquier hallazgo de severidad "error" o "warning".
+failure-threshold: warning
+ignored:
+  # DL3018 (fijar versión en apk add): no se usa apk add.
+  # DL3017 (no usar apk upgrade): se ignora A PROPÓSITO; "apk upgrade" aplica los
+  # parches de seguridad de Alpine que detectó Snyk Container (ver README).
+  - DL3017

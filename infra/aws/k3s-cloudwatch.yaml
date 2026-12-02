@@ -42,10 +42,9 @@ Resources:
   GrupoSeguridad:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: msinventario k3s - API de Kubernetes y Kiali (sin SSH, acceso por Session Manager)
+      GroupDescription: msinventario k3s - solo API de Kubernetes con TLS (sin SSH, acceso por Session Manager)
       SecurityGroupIngress:
         - { IpProtocol: tcp, FromPort: 6443, ToPort: 6443, CidrIp: !Ref CidrAdministracion, Description: API de Kubernetes (pipeline) }
-        - { IpProtocol: tcp, FromPort: 30001, ToPort: 30001, CidrIp: !Ref CidrAdministracion, Description: Kiali (solo lectura) }
       Tags: [{ Key: Name, Value: msinventario-k3s }]
 
   Servidor:
@@ -210,6 +209,7 @@ Outputs:
     Description: Grafana no se publica en internet; se abre por el túnel cifrado de la API de Kubernetes
     Value: "kubectl -n monitoreo port-forward svc/grafana 3000:3000  ->  http://localhost:3000"
   Kiali:
-    Value: !Sub "http://${Servidor.PublicIp}:30001/kiali"
+    Description: Kiali no se publica en internet; se abre por el túnel cifrado de la API de Kubernetes
+    Value: "kubectl -n istio-system port-forward svc/kiali 20001:20001  ->  http://localhost:20001/kiali"
   DashboardCloudWatch:
     Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/msinventario-infra"

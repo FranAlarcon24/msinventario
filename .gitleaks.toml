@@ -1,0 +1,12 @@
+# Gitleaks: detección de secretos (claves, tokens, contraseñas) en el código y
+# en TODO el historial de git. Usa las reglas por defecto de Gitleaks.
+title = "msinventario"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ejemplos documentados que no son secretos reales"
+paths = [
+  '''docs/.*\.md''',
+]
