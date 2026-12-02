@@ -4,13 +4,15 @@
 #   Snyk Security Scan ─────────┐
 #                               ├─> SonarCloud Analysis ─> Build Jar ─> Docker Image (build + Snyk Container
 #   Run Tests (JUnit + JaCoCo) ─┘                                        + health + push GHCR)
-#                                                                         ─> Deploy Staging (Docker Compose)
-#                                                                         ─> Deploy Kubernetes (kind)
+#   Validar Monitoreo ──────────────────────────────────┘                 ─> Deploy Staging (Docker Compose)
+#                                                                         ─> Deploy Kubernetes (kind) + observabilidad
+#                                                                         ─> Deploy Nube (Kubernetes real, opcional)
 #   (solo en PR) Dependency Review
 #
 # Cada job depende del anterior (needs): si una etapa falla, el pipeline se detiene
 # y la imagen NO se publica.
-# Artefactos generados: test-reports, jacoco-report, snyk-report, snyk-container-report, app-jar
+# Artefactos generados: test-reports, jacoco-report, snyk-report, snyk-container-report, app-jar,
+#                       manifiesto-k8s, evidencia-observabilidad (EP3)
 # =============================================================================
 name: Spring Boot CI/CD Pipeline
 
@@ -152,6 +154,8 @@ jobs:
     permissions:
       contents: read
       checks: write
+    outputs:
+      cobertura: ${{ steps.cobertura.outputs.porcentaje }}   # se envía al dashboard después del despliegue
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -177,12 +181,14 @@ jobs:
           include_passed: true
 
       - name: Resumen de cobertura (JaCoCo)
+        id: cobertura
         if: always()
         run: |
           CSV=target/site/jacoco/jacoco.csv
           if [ -f "$CSV" ]; then
             read -r MISS COV < <(awk -F, 'NR>1 {m+=$8; c+=$9} END {print m, c}' "$CSV")
             PCT=$(awk -v c="$COV" -v m="$MISS" 'BEGIN {printf "%.1f", (c*100)/(c+m)}')
+            echo "porcentaje=$PCT" >> "$GITHUB_OUTPUT"
             {
               echo "### Cobertura de pruebas (JaCoCo)"
               echo "| Métrica | Valor |"
@@ -281,12 +287,58 @@ jobs:
 
 
   # ===========================================================================
+  # 1c. Validación de la configuración de observabilidad (EP3)
+  #     Revisa que la configuración de Prometheus, las reglas de alerta, los
+  #     manifiestos de Kubernetes y el dashboard sean válidos ANTES de desplegar.
+  # ===========================================================================
+  validar-monitoreo:
+    name: Validar Monitoreo (Prometheus, K8s, Grafana)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROMETHEUS_VERSION: "3.5.0"
+      KUBECONFORM_VERSION: "0.7.0"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Instalar promtool y kubeconform
+        run: |
+          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz" \
+            | tar xz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar xz kubeconform
+          sudo install -m 0755 promtool kubeconform /usr/local/bin/
+
+      - name: Configuración de Prometheus y reglas de alerta (promtool)
+        run: |
+          promtool check config --syntax-only k8s/monitoreo/config/prometheus.yml
+          promtool check rules k8s/monitoreo/config/alertas.yml
+
+      - name: Manifiestos de Kubernetes (kustomize + kubeconform)
+        run: |
+          for dir in k8s k8s/monitoreo; do
+            echo "== $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -summary -
+          done
+
+      - name: Dashboard de Grafana (JSON válido y paneles mínimos)
+        run: |
+          D=k8s/monitoreo/config/dashboards/msinventario.json
+          jq -e '.uid == "msinventario"' "$D"
+          for titulo in "Cobertura de pruebas" "Tiempo de despliegue" "CPU por pod" "Memoria heap usada por pod" "Tasa de errores" "Logs de errores y advertencias"; do
+            jq -e --arg t "$titulo" 'any(.panels[]; .title == $t)' "$D" > /dev/null \
+              || { echo "::error::Falta el panel '$titulo' en el dashboard"; exit 1; }
+            echo "Panel '$titulo' OK"
+          done
+
+  # ===========================================================================
   # 2. Empaquetado de la aplicación
   # ===========================================================================
   build:
     name: Build Jar
     # Solo se ejecuta si pasan las pruebas, el análisis de seguridad y el de calidad
-    needs: [test, snyk-scan, sonar-analysis]
+    needs: [test, snyk-scan, sonar-analysis, validar-monitoreo]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -357,6 +409,10 @@ jobs:
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}   # incluye el commit (org.opencontainers.image.revision)
+          # Trazabilidad (EP3): la app expone el commit en /actuator/info y en inventario_build_info
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            APP_VERSION=${{ steps.vars.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -503,22 +559,25 @@ jobs:
 
   # ===========================================================================
   # 5. Despliegue automático en Kubernetes (clúster kind = producción simulada)
-  #    Solo en push a main y después de que staging pase: usa exactamente la
-  #    misma imagen publicada y probada en los jobs anteriores.
+  #    + stack de observabilidad (EP3). Solo en push a main (o ejecución manual)
+  #    y después de que staging pase: usa exactamente la misma imagen publicada.
   # ===========================================================================
   deploy-k8s:
-    name: Deploy Kubernetes (kind)
-    needs: [docker-image, deploy-staging]
+    name: Deploy Kubernetes (kind) + Observabilidad
+    needs: [test, snyk-scan, sonar-analysis, docker-image, deploy-staging]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     environment: production   # historial de despliegues en Settings > Environments
     permissions:
       contents: read
       packages: read           # descargar la imagen desde GHCR
+      actions: read            # leer la hora de inicio del workflow (duración del pipeline)
     env:
       IMAGE: ${{ needs.docker-image.outputs.image }}
       TAG: ${{ needs.docker-image.outputs.tag }}
+      GIT_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -547,40 +606,16 @@ jobs:
           kubectl -n kube-system patch deployment metrics-server --type=json \
             -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 
-      - name: Renderizar manifiestos con la imagen exacta (trazabilidad)
+      - name: Desplegar monitoreo + microservicio (mide el tiempo de despliegue)
+        id: despliegue
         env:
-          CAUSA: "commit ${{ github.sha }} | run ${{ github.run_id }} | ${{ needs.docker-image.outputs.image }}:${{ needs.docker-image.outputs.tag }}"
-        run: |
-          sed -i "s|newName: .*|newName: ${IMAGE}|; s|newTag: .*|newTag: ${TAG}|" k8s/kustomization.yaml
-          kubectl kustomize k8s > manifiesto-renderizado.yaml
-          # Anota en el Deployment qué commit y qué ejecución lo generaron (kubectl rollout history)
-          yq -i '(select(.kind == "Deployment") | .metadata.annotations."kubernetes.io/change-cause") = strenv(CAUSA)' manifiesto-renderizado.yaml
-          yq -i '(select(.kind == "Deployment") | .spec.template.metadata.annotations."inventario/commit") = strenv(GITHUB_SHA)' manifiesto-renderizado.yaml
-          grep -n "image:" manifiesto-renderizado.yaml
-
-      - name: Desplegar en Kubernetes
-        run: |
-          kubectl apply -f manifiesto-renderizado.yaml
-          kubectl -n inventario rollout status deployment/msinventario --timeout=300s
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: bash scripts/desplegar-k8s.sh
 
       - name: Prueba de humo a través del Service
         run: |
           kubectl -n inventario port-forward svc/msinventario 8081:80 > port-forward.log 2>&1 &
-          for i in $(seq 1 30); do
-            curl -fs http://localhost:8081/actuator/health | grep -q '"status":"UP"' && break
-            [ "$i" -eq 30 ] && { echo "::error::El servicio no respondió UP"; exit 1; }
-            sleep 2
-          done
-          echo "Health OK"
-          curl -fsS -o /dev/null http://localhost:8081/api/productos && echo "GET /api/productos OK"
-          CODIGO=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8081/api/productos \
-            -H 'Content-Type: application/json' -d '{"nombre":"Smoke test","stock":1,"precio":1000}')
-          [ "$CODIGO" = "201" ] || { echo "::error::POST esperaba 201 y recibió $CODIGO"; exit 1; }
-          echo "POST /api/productos OK (201)"
-          CODIGO=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8081/api/productos \
-            -H 'Content-Type: application/json' -d '{"nombre":"","stock":-1,"precio":0}')
-          [ "$CODIGO" = "400" ] || { echo "::error::Validación esperaba 400 y recibió $CODIGO"; exit 1; }
-          echo "Validación OK (400)"
+          bash scripts/smoke-test.sh http://localhost:8081
 
       - name: Prueba de escalabilidad (escalar a 3 réplicas)
         run: |
@@ -590,30 +625,156 @@ jobs:
           echo "Réplicas listas: $LISTAS"
           [ "$LISTAS" -ge 3 ] || { echo "::error::No se alcanzaron 3 réplicas listas"; exit 1; }
 
+      - name: Verificar observabilidad (métricas, logs, alertas y dashboard)
+        run: bash scripts/verificar-observabilidad.sh
+
+      - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COBERTURA: ${{ needs.test.outputs.cobertura }}
+          TIEMPO_DESPLIEGUE: ${{ steps.despliegue.outputs.tiempo_despliegue }}
+          ENTORNO: kind
+          QUALITY_GATES: >-
+            pruebas_y_cobertura=${{ needs.test.result }}
+            seguridad_snyk=${{ needs.snyk-scan.result }}
+            calidad_sonarcloud=${{ needs.sonar-analysis.result }}
+            imagen_segura=${{ needs.docker-image.result }}
+            staging=${{ needs.deploy-staging.result }}
+        run: |
+          INICIO_ISO=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .run_started_at)
+          export PIPELINE_INICIO=$(date -d "$INICIO_ISO" +%s)
+          bash scripts/publicar-metricas-cicd.sh
+
+      - name: Captura del dashboard de Grafana (evidencia)
+        continue-on-error: true
+        run: |
+          sleep 45   # deja pasar algunos scrapes para que los gráficos tengan datos
+          kubectl -n monitoreo port-forward svc/grafana 3000:3000 > /dev/null 2>&1 &
+          sleep 5
+          mkdir -p evidencia-observabilidad
+          google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1600,3000 \
+            --virtual-time-budget=25000 --screenshot=evidencia-observabilidad/dashboard-grafana.png \
+            "http://localhost:3000/d/msinventario?orgId=1&kiosk&from=now-15m&to=now"
+          ls -la evidencia-observabilidad
+
       - name: Evidencia del despliegue
         if: always()
         run: |
           {
             echo "### Despliegue en Kubernetes (kind)"
-            echo "Imagen: \`${IMAGE}:${TAG}\` · Commit: \`${GITHUB_SHA}\`"
+            echo "Imagen: \`${IMAGE}:${TAG}\` · Commit: \`${GITHUB_SHA}\` · Tiempo de despliegue: ${{ steps.despliegue.outputs.tiempo_despliegue }} s"
             echo '```'
             kubectl -n inventario get deploy,rs,pods,svc,hpa,pdb -o wide 2>&1 || true
             echo
             kubectl -n inventario rollout history deployment/msinventario 2>&1 || true
+            echo
+            kubectl -n monitoreo get deploy,pods,svc 2>&1 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Diagnóstico en caso de falla
         if: failure()
         run: |
-          kubectl -n inventario get events --sort-by=.lastTimestamp | tail -50 || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -60 || true
           kubectl -n inventario describe pods || true
           kubectl -n inventario logs deploy/msinventario --tail=200 || true
+          for d in prometheus loki alloy grafana pushgateway; do
+            echo "== $d"; kubectl -n monitoreo logs "deploy/$d" --tail=60 || true
+          done
 
-      - name: Guardar manifiesto desplegado
+      - name: Guardar manifiesto desplegado y evidencia de observabilidad
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: manifiesto-k8s
-          path: manifiesto-renderizado.yaml
+          name: evidencia-observabilidad
+          path: |
+            manifiesto-renderizado.yaml
+            metricas-cicd.txt
+            evidencia-observabilidad/
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # 6. Despliegue en un clúster Kubernetes REAL en la nube (EP3, IE2)
+  #    Se activa cuando existe el secreto KUBECONFIG_B64 (kubeconfig en base64
+  #    del clúster: k3s en AWS EC2, EKS, AKS, GKE...). Si no existe, se omite.
+  #    El monitoreo queda corriendo en la nube con historial en Prometheus.
+  # ===========================================================================
+  deploy-nube:
+    name: Deploy Nube (Kubernetes) + Observabilidad
+    needs: [test, snyk-scan, sonar-analysis, docker-image, deploy-k8s]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: nube
+    permissions:
+      contents: read
+      actions: read
+    env:
+      IMAGE: ${{ needs.docker-image.outputs.image }}
+      TAG: ${{ needs.docker-image.outputs.tag }}
+      GIT_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+    steps:
+      - name: Verificar si hay un clúster en la nube configurado
+        id: cfg
+        run: |
+          if [ -z "$KUBECONFIG_B64" ]; then
+            echo "::notice title=Nube omitida::No existe el secreto KUBECONFIG_B64; el despliegue en la nube se omite (ver docs/EP3-observabilidad.md)."
+            echo "habilitado=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "habilitado=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.cfg.outputs.habilitado == 'true'
+        uses: actions/checkout@v7
+
+      - name: Configurar acceso al clúster
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: |
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+          kubectl version
+          kubectl get nodes -o wide
+
+      - name: Desplegar monitoreo + microservicio
+        id: despliegue
+        if: steps.cfg.outputs.habilitado == 'true'
+        env:
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: bash scripts/desplegar-k8s.sh
+
+      - name: Verificar observabilidad
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: bash scripts/verificar-observabilidad.sh
+
+      - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
+        if: steps.cfg.outputs.habilitado == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COBERTURA: ${{ needs.test.outputs.cobertura }}
+          TIEMPO_DESPLIEGUE: ${{ steps.despliegue.outputs.tiempo_despliegue }}
+          ENTORNO: nube
+          QUALITY_GATES: >-
+            pruebas_y_cobertura=${{ needs.test.result }}
+            seguridad_snyk=${{ needs.snyk-scan.result }}
+            calidad_sonarcloud=${{ needs.sonar-analysis.result }}
+            imagen_segura=${{ needs.docker-image.result }}
+            kubernetes_kind=${{ needs.deploy-k8s.result }}
+        run: |
+          INICIO_ISO=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .run_started_at)
+          export PIPELINE_INICIO=$(date -d "$INICIO_ISO" +%s)
+          bash scripts/publicar-metricas-cicd.sh
+
+      - name: Guardar evidencia
+        if: always() && steps.cfg.outputs.habilitado == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-nube
+          path: |
+            manifiesto-renderizado.yaml
+            metricas-cicd.txt
+            evidencia-observabilidad/
           if-no-files-found: warn
