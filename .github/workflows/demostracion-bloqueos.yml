@@ -23,39 +23,42 @@ permissions:
   contents: read
 
 jobs:
+  # El contexto "matrix" no está disponible en el "if" de un job, por eso el
+  # filtro por escenario se hace aquí y el job "demostrar" recibe la lista ya filtrada.
+  preparar:
+    name: Seleccionar escenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      escenarios: ${{ steps.filtro.outputs.escenarios }}
+    steps:
+      - id: filtro
+        env:
+          ELEGIDO: ${{ inputs.escenario }}
+        run: |
+          TODOS='[
+            {"escenario":"secreto","control":"Gitleaks (job Auditoría de Cumplimiento)","falla":"Se escribe una clave de AWS en application.properties"},
+            {"escenario":"dependencia-vulnerable","control":"Snyk Open Source (job Snyk Security Scan)","falla":"Se vuelve a Tomcat 11.0.24, con vulnerabilidades críticas conocidas"},
+            {"escenario":"prueba-fallida","control":"JUnit (job Run Tests)","falla":"Se agrega una prueba que falla"},
+            {"escenario":"cobertura-baja","control":"JaCoCo check ≥ 70 % (job Run Tests)","falla":"Se agrega código sin pruebas que baja la cobertura"},
+            {"escenario":"contenedor-root","control":"Auditoría DOC-01 (job Auditoría de Cumplimiento)","falla":"Se elimina USER del Dockerfile (la imagen correría como root)"},
+            {"escenario":"politica-k8s","control":"Auditoría K8S-01/K8S-02 (job Auditoría de Cumplimiento)","falla":"Se quitan los límites de recursos y se permite escalar privilegios"},
+            {"escenario":"sin-mtls","control":"Auditoría MESH-01 (job Auditoría de Cumplimiento)","falla":"Se cambia el mTLS de STRICT a PERMISSIVE"},
+            {"escenario":"endpoint-sensible","control":"Auditoría APP-01 (job Auditoría de Cumplimiento)","falla":"Se exponen todos los endpoints de Actuator (env, heapdump)"}
+          ]'
+          LISTA=$(echo "$TODOS" | jq -c --arg e "$ELEGIDO" '[.[] | select($e == "todos" or .escenario == $e)]')
+          echo "Escenarios a demostrar: $LISTA"
+          echo "escenarios=$LISTA" >> "$GITHUB_OUTPUT"
+
   demostrar:
     name: "Bloqueo: ${{ matrix.escenario }}"
-    if: inputs.escenario == 'todos' || inputs.escenario == matrix.escenario
+    needs: preparar
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - escenario: secreto
-            control: Gitleaks (job Auditoría de Cumplimiento)
-            falla: Se escribe una clave de AWS en application.properties
-          - escenario: dependencia-vulnerable
-            control: Snyk Open Source (job Snyk Security Scan)
-            falla: Se vuelve a Tomcat 11.0.24, con vulnerabilidades críticas conocidas
-          - escenario: prueba-fallida
-            control: JUnit (job Run Tests)
-            falla: Se agrega una prueba que falla
-          - escenario: cobertura-baja
-            control: JaCoCo check ≥ 70 % (job Run Tests)
-            falla: Se agrega código sin pruebas que baja la cobertura
-          - escenario: contenedor-root
-            control: Auditoría DOC-01 (job Auditoría de Cumplimiento)
-            falla: Se elimina USER del Dockerfile (la imagen correría como root)
-          - escenario: politica-k8s
-            control: Auditoría K8S-01/K8S-02 (job Auditoría de Cumplimiento)
-            falla: Se quitan los límites de recursos y se permite escalar privilegios
-          - escenario: sin-mtls
-            control: Auditoría MESH-01 (job Auditoría de Cumplimiento)
-            falla: Se cambia el mTLS de STRICT a PERMISSIVE
-          - escenario: endpoint-sensible
-            control: Auditoría APP-01 (job Auditoría de Cumplimiento)
-            falla: Se exponen todos los endpoints de Actuator (env, heapdump)
+        include: ${{ fromJSON(needs.preparar.outputs.escenarios) }}
     steps:
       - uses: actions/checkout@v7
 
