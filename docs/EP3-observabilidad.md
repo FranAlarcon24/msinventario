@@ -91,7 +91,7 @@ Pasos:
 2. Esperar ~5 minutos. En *Outputs* copiar el comando **ObtenerKubeconfig**, ejecutarlo en **EC2 → Conectar → Session Manager** y copiar la salida.
 3. En GitHub: *Settings → Secrets and variables → Actions*: secreto **`KUBECONFIG_B64`** (la salida anterior) y, opcional, **`GRAFANA_ADMIN_PASSWORD`**.
 4. Hacer pública la imagen: *GitHub → Packages → msinventario → Package settings → Change visibility → Public* (el clúster la descarga desde GHCR sin credenciales).
-5. Ejecutar el pipeline (push a `main` o *Run workflow*). El job **Deploy Nube** despliega, verifica y deja Grafana en `http://<IP>:30300`.
+5. Ejecutar el pipeline (push a `main` o *Run workflow*). El job **Deploy Nube** despliega y verifica todo.
 
 > En AWS Academy la sesión dura 4 horas y la instancia se detiene al terminar el laboratorio; al reiniciarla cambia la IP pública, por lo que hay que regenerar `KUBECONFIG_B64`. Para no consumir créditos: eliminar el stack al terminar.
 
@@ -104,7 +104,7 @@ kubectl -n monitoreo port-forward svc/grafana 3000:3000      # http://localhost:
 kubectl -n monitoreo port-forward svc/prometheus 9090:9090   # http://localhost:9090/alerts
 ```
 
-Para dejar Grafana visible desde internet en la EC2: `kubectl -n monitoreo patch svc grafana -p '{"spec":{"type":"NodePort","ports":[{"port":3000,"nodePort":30300}]}}'` y abrir el puerto 30300 en el Security Group (los anónimos solo pueden ver, no editar).
+Grafana **no se publica en internet**: se abre con `kubectl port-forward`, que pasa por la conexión cifrada (TLS) y autenticada de la API de Kubernetes. Así no queda un panel expuesto sin HTTPS (SonarCloud lo marca como vulnerabilidad).
 
 ## IE3 – Dashboard "msinventario – Observabilidad y CI/CD"
 

@@ -29,7 +29,7 @@ Parameters:
   CidrAdministracion:
     Type: String
     Default: 0.0.0.0/0
-    Description: "Rango de IP que puede usar la API de Kubernetes (6443) y ver Grafana/Kiali. GitHub Actions necesita 6443; restringir los paneles a tu IP (x.x.x.x/32) si es posible"
+    Description: "Rango de IP que puede usar la API de Kubernetes (6443, cifrada con TLS). GitHub Actions la necesita. Grafana se ve con kubectl port-forward (no se publica)"
   PerfilInstancia:
     Type: String
     Default: LabInstanceProfile
@@ -42,10 +42,9 @@ Resources:
   GrupoSeguridad:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: msinventario k3s - API de Kubernetes, Grafana y Kiali (sin SSH, acceso por Session Manager)
+      GroupDescription: msinventario k3s - API de Kubernetes y Kiali (sin SSH, acceso por Session Manager)
       SecurityGroupIngress:
         - { IpProtocol: tcp, FromPort: 6443, ToPort: 6443, CidrIp: !Ref CidrAdministracion, Description: API de Kubernetes (pipeline) }
-        - { IpProtocol: tcp, FromPort: 30300, ToPort: 30300, CidrIp: !Ref CidrAdministracion, Description: Grafana (solo lectura) }
         - { IpProtocol: tcp, FromPort: 30001, ToPort: 30001, CidrIp: !Ref CidrAdministracion, Description: Kiali (solo lectura) }
       Tags: [{ Key: Name, Value: msinventario-k3s }]
 
@@ -101,7 +100,7 @@ Resources:
           /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 \
             -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json -s
 
-          # --- 2. k3s (Kubernetes). Traefik desactivado: el acceso es por NodePort.
+          # --- 2. k3s (Kubernetes). Traefik desactivado: los paneles se abren con kubectl port-forward.
           curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --tls-san $IP_PUBLICA --disable traefik --write-kubeconfig-mode 600" sh -
           until /usr/local/bin/kubectl get nodes; do sleep 5; done
           echo "k3s listo en $IP_PUBLICA" > /root/k3s-listo.txt
@@ -208,7 +207,8 @@ Outputs:
     Description: Ejecutar en Session Manager de la instancia y guardar la salida como secreto KUBECONFIG_B64 en GitHub
     Value: !Sub "sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/${Servidor.PublicIp}/' | base64 -w0"
   Grafana:
-    Value: !Sub "http://${Servidor.PublicIp}:30300"
+    Description: Grafana no se publica en internet; se abre por el túnel cifrado de la API de Kubernetes
+    Value: "kubectl -n monitoreo port-forward svc/grafana 3000:3000  ->  http://localhost:3000"
   Kiali:
     Value: !Sub "http://${Servidor.PublicIp}:30001/kiali"
   DashboardCloudWatch:

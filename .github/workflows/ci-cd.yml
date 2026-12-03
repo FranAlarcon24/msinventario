@@ -297,17 +297,25 @@ jobs:
     timeout-minutes: 10
     env:
       PROMETHEUS_VERSION: "3.5.0"
+      PROMETHEUS_SHA256: "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a"
       KUBECONFORM_VERSION: "0.7.0"
+      KUBECONFORM_SHA256: "c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3"
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Instalar promtool y kubeconform
         run: |
-          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz" \
-            | tar xz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
-          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            | tar xz kubeconform
+          # Solo HTTPS (TLS 1.2+) y verificación del checksum oficial antes de usar los binarios
+          curl --proto "=https" --tlsv1.2 -fsSL -o prometheus.tgz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  prometheus.tgz" | sha256sum -c -
+          tar xzf prometheus.tgz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          curl --proto "=https" --tlsv1.2 -fsSL -o kubeconform.tgz \
+            "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c -
+          tar xzf kubeconform.tgz kubeconform
+          rm -f prometheus.tgz kubeconform.tgz
           sudo install -m 0755 promtool kubeconform /usr/local/bin/
 
       - name: Configuración de Prometheus y reglas de alerta (promtool)
@@ -750,12 +758,6 @@ jobs:
         if: steps.cfg.outputs.habilitado == 'true'
         run: bash scripts/verificar-observabilidad.sh
 
-      - name: Exponer Grafana en el nodo (NodePort 30300, solo lectura)
-        if: steps.cfg.outputs.habilitado == 'true'
-        run: |
-          kubectl -n monitoreo patch svc grafana --type=merge \
-            -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":3000,"targetPort":"http","nodePort":30300}]}}'
-          echo "Grafana: http://$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}'):30300" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
         if: steps.cfg.outputs.habilitado == 'true'
