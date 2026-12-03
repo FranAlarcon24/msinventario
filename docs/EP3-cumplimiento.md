@@ -154,12 +154,24 @@ Para una demostración con el pipeline completo: crear una rama, agregar una pru
 | Política de cumplimiento incumplida | Reporte de auditoría | Corregir el manifiesto o pedir una excepción documentada |
 | Tráfico inesperado entre servicios | Kiali | Ajustar la AuthorizationPolicy |
 
-## Evidencias a adjuntar
+## Evidencias
 
-- [ ] Resumen del job *Auditoría de Cumplimiento* (tabla de 22 políticas en verde).
-- [ ] Artefacto `reporte-cumplimiento` descargado.
-- [ ] Ejecución de *Demostración de bloqueos* con los 8 escenarios en verde.
-- [ ] Un PR con un check en rojo y el merge bloqueado.
-- [ ] Captura del ruleset `proteger-main` (Settings → Rules).
-- [ ] Tabla "Verificación de políticas de la malla" del job de despliegue.
-- [ ] Captura de Kiali con el grafo de `inventario` y el candado de mTLS.
+**Ruleset `proteger-main`:** PR obligatorio, checks de estado obligatorios, sin force push ni borrado, lista de excepciones vacía.
+
+![Ruleset proteger-main](evidencia/ruleset-main.png)
+
+**La auditoría detuvo el pipeline** (ejecución [47021922034, intento 1](https://github.com/FranAlarcon24/msinventario/actions/runs/47021922034/attempts/1)): *Auditoría de Cumplimiento* falló y Build, Docker y los tres despliegues no se ejecutaron.
+
+![Auditoría detuvo el pipeline](evidencia/auditoria-detuvo-pipeline.png)
+
+**Demostración de bloqueos** ([ejecución 47017593236](https://github.com/FranAlarcon24/msinventario/actions/runs/47017593236)): los 8 escenarios de falla fueron detectados por su control.
+
+![Demostración de bloqueos](evidencia/demo-bloqueos.png)
+
+**Pipeline completo en verde** ([ejecución 47142597683](https://github.com/FranAlarcon24/msinventario/actions/runs/47142597683)): controles de seguridad y calidad antes del despliegue en la nube.
+
+![Pipeline en verde](evidencia/pipeline-verde.png)
+
+**Kiali:** grafo del namespace `inventario` con mTLS (candado) entre los servicios.
+
+![Kiali con mTLS](evidencia/kiali-mtls.png)
