@@ -208,7 +208,7 @@ Referencia: https://bibliotecas.duoc.cl/ia
 
 > Redactadas por el equipo, sin apoyo de IA.
 
-_Pendiente._
+Como equipo, logramos que nuestra app de inventario se desplegara sola cada vez que aprobábamos un cambio, con pruebas y revisión de seguridad antes de llegar a producción. Al principio pensábamos que lo más difícil sería escribir el código, pero lo que más tiempo nos tomó fue coordinarnos: varias veces trabajamos sobre la misma rama y tuvimos conflictos. Eso nos obligó a acordar reglas claras de ramas y revisiones, que al final se volvieron parte del proyecto. También vimos que tener métricas visibles cambió cómo tomábamos decisiones: dejamos de adivinar por qué algo estaba lento y empezamos a mirar los datos. Si tuviéramos que hacerlo de nuevo, configuraríamos el monitoreo desde el primer día y no al final.
 
 ## Reflexión individual – Jaime Barrales
 
