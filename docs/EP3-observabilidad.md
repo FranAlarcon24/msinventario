@@ -43,6 +43,7 @@ flowchart LR
 | **Reglas de alerta** | Detectan anomalías: pod caído, sin réplicas, >5 % de errores 5xx, latencia p95 > 1 s, heap > 85 %, CPU > 80 %, reinicios, cobertura < 70 % | `config/alertas.yml` |
 | **Grafana Alloy + Loki** | Alloy lee los logs de los pods vía API de Kubernetes, extrae `level` y `requestId`, y los guarda en Loki | `alloy.yaml`, `loki.yaml`, `config/config.alloy` |
 | **Grafana** | Visualiza métricas y logs; datasources y dashboard se cargan desde el repo | `grafana.yaml`, `config/grafana-*.yaml` |
+| **Amazon CloudWatch + SNS** | Métricas del nodo EC2 (CPU, RAM, disco), logs de los contenedores, dashboard y alarmas por correo | `infra/aws/k3s-cloudwatch.yaml` |
 
 **Métricas de negocio propias** (`/actuator/prometheus`):
 
@@ -73,19 +74,28 @@ Antes de construir, el job **Validar Monitoreo** revisa con `promtool` la config
 
 ### Configurar el clúster en la nube (una vez)
 
-Opción recomendada para AWS Academy: **k3s en una instancia EC2** (Kubernetes certificado, liviano).
+Se usa **k3s en una instancia EC2** de AWS Academy (Kubernetes certificado y liviano; EKS no está disponible o es costoso en Academy). Todo está en la plantilla **`infra/aws/k3s-cloudwatch.yaml`**, que además configura **Amazon CloudWatch**:
 
-1. Crear una EC2 Ubuntu `t3.medium` (2 vCPU, 4 GB), abrir en el Security Group el puerto **6443** (API de Kubernetes) y 22.
-2. Instalar k3s (agregando la IP pública al certificado):
-   ```bash
-   curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--tls-san <IP_PUBLICA>" sh -
-   sudo cat /etc/rancher/k3s/k3s.yaml | sed "s/127.0.0.1/<IP_PUBLICA>/" | base64 -w0
-   ```
-3. En GitHub: *Settings → Secrets and variables → Actions*: secreto **`KUBECONFIG_B64`** con la salida anterior y (opcional) **`GRAFANA_ADMIN_PASSWORD`**.
+| Recurso | Para qué |
+|---|---|
+| EC2 Amazon Linux 2023 (`t3.large`, disco cifrado, IMDSv2, sin SSH) | Nodo de Kubernetes (k3s). Acceso por Session Manager |
+| CloudWatch Agent | Envía `mem_used_percent`, `disk_used_percent` y los **logs de los contenedores** de la app a CloudWatch Logs (`/msinventario/contenedores`) |
+| Dashboard `msinventario-infra` | CPU, RAM, disco, estado de alarmas, errores por minuto y tabla de logs ERROR/WARN |
+| Alarmas `msinventario-CPU-50` y `msinventario-RAM-85` | CPU > 50 % (5 min) y RAM > 85 % |
+| Tema SNS `SNS-Alertas-msinventario` | Envía las alarmas por correo |
+| Filtro de métricas `LogsError` | Convierte los logs de nivel ERROR en una métrica |
+
+Pasos:
+
+1. AWS Academy → *Start Lab* → consola → **CloudFormation → Create stack → Upload a template file** → `infra/aws/k3s-cloudwatch.yaml`. Indicar el correo y crear. Confirmar la suscripción en el correo que llega de SNS.
+2. Esperar ~5 minutos. En *Outputs* copiar el comando **ObtenerKubeconfig**, ejecutarlo en **EC2 → Conectar → Session Manager** y copiar la salida.
+3. En GitHub: *Settings → Secrets and variables → Actions*: secreto **`KUBECONFIG_B64`** (la salida anterior) y, opcional, **`GRAFANA_ADMIN_PASSWORD`**.
 4. Hacer pública la imagen: *GitHub → Packages → msinventario → Package settings → Change visibility → Public* (el clúster la descarga desde GHCR sin credenciales).
-5. Ejecutar el pipeline (push a `main` o *Run workflow*).
+5. Ejecutar el pipeline (push a `main` o *Run workflow*). El job **Deploy Nube** despliega, verifica y deja Grafana en `http://<IP>:30300`.
 
-> Con EKS, AKS o GKE funciona igual: solo cambia cómo se obtiene el kubeconfig. Con AWS Academy, las credenciales del Learner Lab expiran cada 4 horas; por eso k3s con kubeconfig propio es más simple.
+> En AWS Academy la sesión dura 4 horas y la instancia se detiene al terminar el laboratorio; al reiniciarla cambia la IP pública, por lo que hay que regenerar `KUBECONFIG_B64`. Para no consumir créditos: eliminar el stack al terminar.
+
+Así el monitoreo queda en dos niveles: **CloudWatch** observa la infraestructura (nodo EC2: CPU, RAM, disco, logs) y **Prometheus/Grafana/Loki** observan la aplicación dentro de Kubernetes (peticiones, errores, latencia, JVM, negocio, CI/CD).
 
 ### Ver Grafana y Prometheus
 

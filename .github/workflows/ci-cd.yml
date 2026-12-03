@@ -750,6 +750,13 @@ jobs:
         if: steps.cfg.outputs.habilitado == 'true'
         run: bash scripts/verificar-observabilidad.sh
 
+      - name: Exponer Grafana en el nodo (NodePort 30300, solo lectura)
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: |
+          kubectl -n monitoreo patch svc grafana --type=merge \
+            -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":3000,"targetPort":"http","nodePort":30300}]}}'
+          echo "Grafana: http://$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}'):30300" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
         if: steps.cfg.outputs.habilitado == 'true'
         env:
