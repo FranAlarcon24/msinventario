@@ -5,7 +5,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.1.2</version>
+		<version>4.1.3</version>
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.duoc</groupId>
@@ -33,8 +33,8 @@
 		<cobertura.minima>0.70</cobertura.minima>
 
 		<!-- Parches de seguridad detectados por Snyk (vulnerabilidades High/Critical).
-		     Fuerzan la última versión de la misma línea que trae Spring Boot 4.1.2.
-		     Se pueden quitar cuando Spring Boot ya incluya estas versiones o superiores. -->
+		     Spring Boot 4.1.3 ya trae estas versiones; se dejan fijas como mínimo
+		     garantizado (la demostración de bloqueos las usa para inyectar una versión vulnerable). -->
 		<tomcat.version>11.0.27</tomcat.version>
 		<jackson-bom.version>3.1.8</jackson-bom.version>
 	</properties>
