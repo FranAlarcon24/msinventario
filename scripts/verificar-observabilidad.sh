@@ -73,6 +73,23 @@ else falla "No hay métricas HTTP"; fi
 if esperar "errores 5xx" 60 mayor_que 'sum(http_server_requests_seconds_count{job="msinventario", status=~"5.."})' 0; then
   ok "Métricas de errores: se registraron los 5xx simulados"
 else falla "No se registran errores 5xx"; fi
+
+# Segunda ola de tráfico: Prometheus calcula increase()/rate() a partir de
+# incrementos entre lecturas. La primera ola llegó antes de que existieran las
+# series, así que se repite ahora que Prometheus ya las está leyendo; así los
+# paneles de errores y de tasa muestran valores reales.
+echo "   Segunda ola de tráfico (para que se vean los incrementos en Grafana)"
+for i in $(seq 1 20); do
+  curl -s -o /dev/null http://localhost:18081/api/productos
+  curl -s -o /dev/null -X POST http://localhost:18081/api/productos -H 'Content-Type: application/json' \
+       -d "{\"nombre\":\"Producto ola2-$i\",\"stock\":$i,\"precio\":2990}"
+  curl -s -o /dev/null http://localhost:18081/api/productos/99999
+  [ $((i % 4)) -eq 0 ] && curl -s -o /dev/null http://localhost:18081/api/simulacion/error
+  sleep 1
+done
+if esperar "incremento 5xx" 90 mayor_que 'sum(increase(http_server_requests_seconds_count{job="msinventario", status=~"5.."}[5m]))' 0; then
+  ok "Prometheus calcula el incremento de errores 5xx (panel 'Errores 5xx')"
+else falla "Prometheus no ve el incremento de errores 5xx"; fi
 if mayor_que 'sum(jvm_memory_used_bytes{job="msinventario"})' 0 && mayor_que 'count(process_cpu_usage{job="msinventario"})' 0; then
   ok "Métricas de recursos: CPU y memoria de la JVM"
 else falla "No hay métricas de CPU/memoria"; fi
