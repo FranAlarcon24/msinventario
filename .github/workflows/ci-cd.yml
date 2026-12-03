@@ -381,7 +381,7 @@ jobs:
           echo "${HADOLINT_SHA256}  hadolint" | sha256sum -c -
           sudo install -m 0755 gitleaks hadolint /usr/local/bin/
           rm -f gitleaks gitleaks.tgz hadolint
-          pip install --quiet pyyaml
+          pip install --quiet --only-binary :all: --require-hashes -r scripts/requirements-auditoria.txt
 
       - name: Gitleaks - secretos en el código y en el historial
         id: gitleaks
