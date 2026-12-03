@@ -1,9 +1,41 @@
 # msinventario
 
-**Asignatura:** DOY0101 – Ingeniería DevOps · **Evaluación Parcial N°2**
+**Asignatura:** DOY0101 – Ingeniería DevOps · **Evaluación Parcial N°3 – Observabilidad y entornos reales en DevOps**
 **Integrantes:** Francisca Alarcón · Jaime Barrales
 
-Microservicio REST de inventario de productos (Java 17 + Spring Boot 4) con un pipeline CI/CD en GitHub Actions.
+Microservicio REST de inventario de productos (Java 17 + Spring Boot 4) con un pipeline CI/CD en GitHub Actions que incorpora observabilidad, métricas de calidad y políticas de cumplimiento automatizadas.
+
+## Entrega EP3
+
+| Parte | Responsable | Indicadores | Documento |
+|---|---|---|---|
+| **1. Observabilidad y despliegue orquestado** | Jaime Barrales | IE1 · IE2 · IE3 | [docs/EP3-observabilidad.md](docs/EP3-observabilidad.md) |
+| **2. Cumplimiento, bloqueos y decisiones técnicas** | Francisca Alarcón | IE4 · IE5 · IE6 | [docs/EP3-cumplimiento.md](docs/EP3-cumplimiento.md) |
+
+| Requisito de la pauta | Implementación |
+|---|---|
+| IE1 – Monitoreo y logging | Prometheus (métricas HTTP, JVM, negocio y alertas), Loki + Alloy (logs JSON con `requestId`), Grafana, **Amazon CloudWatch** (CPU, RAM, disco, logs y alarmas SNS) |
+| IE2 – Despliegue orquestado en la nube | Kubernetes: kind en cada pipeline y **k3s en AWS EC2** (`infra/aws/`), con monitoreo, Istio y verificación automática |
+| IE3 – Dashboard con métricas CI/CD | Grafana *msinventario*: tiempo de despliegue, cobertura, CPU/memoria, errores, logs, quality gates, commit desplegado |
+| IE4 – Documentación y decisiones | `docs/` + tabla "señal → decisión" |
+| IE5 – Políticas de cumplimiento | Ruleset de `main`, SonarCloud, Snyk, Gitleaks, Hadolint, auditoría propia de 22 políticas, Istio mTLS STRICT + AuthorizationPolicy |
+| IE6 – El pipeline se detiene | `needs` + quality gates; workflow **Demostración de bloqueos** con 8 fallas críticas |
+
+### Pipeline
+
+```mermaid
+flowchart LR
+    SN[Snyk] --> SQ[SonarCloud]
+    T[Run Tests + JaCoCo] --> SQ
+    C[Auditoría de Cumplimiento] --> B[Build Jar]
+    V[Validar Monitoreo] --> B
+    SQ --> B --> D[Docker Image + Snyk Container] --> S[Staging<br/>Docker Compose]
+    S --> K[Kubernetes kind<br/>+ Prometheus/Grafana/Loki<br/>+ Istio/Kiali]
+    K --> N[Nube: k3s en AWS<br/>+ CloudWatch]
+    K -. métricas del pipeline .-> G[(Grafana)]
+```
+
+---
 
 ---
 
@@ -161,8 +193,31 @@ curl http://localhost:8081/actuator/health
 
 ---
 
+## Declaración de uso de Inteligencia Artificial
+
+Según las indicaciones de la evaluación, declaramos:
+
+| Herramienta | Uso | Validación del equipo |
+|---|---|---|
+| Claude Code (Anthropic) | Apoyo para generar borradores de configuración (manifiestos, pipeline, scripts), documentación técnica y diagramas | Revisamos, ejecutamos y ajustamos cada archivo; las pruebas y el pipeline validan el resultado |
+
+No se usó IA para las conclusiones, las justificaciones técnicas ni las reflexiones individuales.
+Referencia: https://bibliotecas.duoc.cl/ia
+
+## Conclusiones del equipo
+
+> Redactadas por el equipo, sin apoyo de IA.
+
+_Pendiente._
+
 ## Reflexión individual – Jaime Barrales
 
-> Redactada por el integrante, sin apoyo de IA.
+> Redactada por el integrante, sin apoyo de IA. Aprendizaje y contribución (Parte 1: observabilidad).
+
+_Pendiente._
+
+## Reflexión individual – Francisca Alarcón
+
+> Redactada por la integrante, sin apoyo de IA. Aprendizaje y contribución (Parte 2: cumplimiento).
 
 _Pendiente._
