@@ -727,11 +727,14 @@ jobs:
 
       - name: Prueba de escalabilidad (escalar a 3 réplicas)
         run: |
-          kubectl -n inventario scale deployment/msinventario --replicas=3
-          kubectl -n inventario rollout status deployment/msinventario --timeout=300s
-          LISTAS=$(kubectl -n inventario get deployment msinventario -o jsonpath='{.status.readyReplicas}')
-          echo "Réplicas listas: $LISTAS"
-          [ "$LISTAS" -ge 3 ] || { echo "::error::No se alcanzaron 3 réplicas listas"; exit 1; }
+          # El HPA controla las réplicas: un "kubectl scale" manual lo revierte de
+          # inmediato a su mínimo (2). Por eso la prueba se hace a través del HPA.
+          kubectl -n inventario patch hpa msinventario --type merge -p '{"spec":{"minReplicas":3}}'
+          kubectl -n inventario wait deployment/msinventario             --for=jsonpath='{.status.readyReplicas}'=3 --timeout=300s             || { echo "::error::No se alcanzaron 3 réplicas listas"; kubectl -n inventario get hpa,pods; exit 1; }
+          echo "Réplicas listas: $(kubectl -n inventario get deployment msinventario -o jsonpath='{.status.readyReplicas}')"
+          kubectl -n inventario get hpa msinventario
+          # Se restaura el mínimo original del HPA
+          kubectl -n inventario patch hpa msinventario --type merge -p '{"spec":{"minReplicas":2}}'
 
       - name: Verificar observabilidad (métricas, logs, alertas y dashboard)
         run: bash scripts/verificar-observabilidad.sh
