@@ -139,10 +139,26 @@ IMAGE=msinventario TAG=local bash scripts/desplegar-k8s.sh
 bash scripts/verificar-observabilidad.sh
 ```
 
-## Evidencias a adjuntar en la entrega
+## Evidencias
 
-- [ ] Captura del job *Validar Monitoreo* en verde.
-- [ ] Resumen del job *Deploy Kubernetes (kind) + Observabilidad*: tabla "Verificación de observabilidad" y "Métricas del pipeline".
-- [ ] `dashboard-grafana.png` del artefacto `evidencia-observabilidad`.
-- [ ] Captura de Grafana en la nube y de `http://localhost:9090/alerts` con una alerta disparada (usar `/api/simulacion/error` en un bucle).
-- [ ] Captura de logs en Grafana filtrando por un `requestId`.
+Capturas tomadas el 2026-12-03 en el clúster k3s de AWS, después de enviar tráfico de prueba con errores simulados (`/api/simulacion/error` y `/api/simulacion/lento`).
+
+**Grafana – Pipeline CI/CD y disponibilidad:** cobertura, tiempo y duración del despliegue, quality gates, versión desplegada por pod, réplicas y disponibilidad.
+
+![Grafana pipeline y disponibilidad](evidencia/grafana-pipeline.png)
+
+**Grafana – Tráfico, errores y latencia:** peticiones por código HTTP, tasa de errores 4xx/5xx, latencia p50/p95/p99 y conteo de logs ERROR/WARN.
+
+![Grafana errores](evidencia/grafana-errores.png)
+
+**Grafana – Uso de recursos:** CPU y memoria (heap y no-heap) por pod.
+
+![Grafana recursos](evidencia/grafana-recursos.png)
+
+**Grafana – Logs (Loki):** logs JSON del microservicio con nivel, servicio, versión y `requestId`.
+
+![Grafana logs](evidencia/grafana-logs.png)
+
+**AWS CloudWatch – dashboard `msinventario-infra`:** CPU, RAM y disco de la instancia con los umbrales de alarma, estado de las alarmas, logs de nivel ERROR por minuto y tabla de errores y advertencias.
+
+![CloudWatch](evidencia/cloudwatch-dashboard.png)
