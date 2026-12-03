@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoreo
+  labels:
+    # Las herramientas de monitoreo cumplen el perfil "restricted" igual que la aplicación
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

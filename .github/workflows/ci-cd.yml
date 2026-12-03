@@ -1,11 +1,21 @@
 # =============================================================================
 # Pipeline CI/CD - Spring Boot (msinventario)
 #
-#   Run Tests ─> Build Jar ─> Docker Image (build + health + push GHCR) ─> Deploy Staging (Docker Compose)
+#   Snyk Security Scan ─────────┐
+#                               ├─> SonarCloud Analysis ─> Build Jar ─> Docker Image (build + Snyk Container
+#   Run Tests (JUnit + JaCoCo) ─┘                                        + health + push GHCR)
+#   Validar Monitoreo ──────────────────────────────────┤                 ─> Deploy Staging (Docker Compose)
+#   Auditoría de Cumplimiento (Gitleaks, Hadolint, ─────┘
+#     políticas propias, reglas de GitHub)
+#                                                                         ─> Deploy Kubernetes (kind) + observabilidad
+#                                                                            + Istio/Kiali (mTLS y autorización verificados)
+#                                                                         ─> Deploy Nube (Kubernetes real, opcional)
+#   (solo en PR) Dependency Review
 #
 # Cada job depende del anterior (needs): si una etapa falla, el pipeline se detiene
 # y la imagen NO se publica.
-# Artefactos generados: test-reports, app-jar
+# Artefactos generados: test-reports, jacoco-report, snyk-report, snyk-container-report, app-jar,
+#                       manifiesto-k8s, evidencia-observabilidad (EP3)
 # =============================================================================
 name: Spring Boot CI/CD Pipeline
 
@@ -31,10 +41,114 @@ concurrency:
 
 env:
   JAVA_VERSION: "17"
+  SNYK_VERSION: "1.1308.3"   # CLI de Snyk con versión fija (sin npm)
+  SNYK_SHA256: "5f323f45885341ea1473639859271925912ece82a2f77bc146bb4468f9838840"
 
 jobs:
   # ===========================================================================
-  # 1. Pruebas unitarias
+  # 0. Análisis de seguridad con Snyk (SCA: dependencias + SAST: código propio)
+  #    Corre en paralelo con las pruebas. Si encuentra algo alto o crítico, BLOQUEA.
+  # ===========================================================================
+  snyk-scan:
+    name: Snyk Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write   # publicar hallazgos en la pestaña Security
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}   # Token guardado en GitHub Secrets
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Verificar que existe SNYK_TOKEN
+        run: |
+          if [ -z "$SNYK_TOKEN" ]; then
+            echo "::error title=Falta SNYK_TOKEN::Configura el secreto SNYK_TOKEN en Settings > Secrets and variables > Actions (y también en Dependabot)."
+            exit 1
+          fi
+
+      - name: Install Snyk CLI (versión fija + verificación de checksum)
+        run: |
+          curl --proto "=https" --tlsv1.2 -fsSL -o snyk "https://static.snyk.io/cli/v${SNYK_VERSION}/snyk-linux"
+          echo "${SNYK_SHA256}  snyk" | sha256sum -c -
+          sudo install -m 0755 snyk /usr/local/bin/snyk
+          rm snyk
+
+      - name: Authenticate Snyk CLI
+        run: snyk auth "$SNYK_TOKEN"
+
+      - name: Snyk test Java dependencies (SCA)
+        id: sca
+        continue-on-error: true   # el bloqueo se aplica en el último paso, después de guardar reportes
+        run: |
+          chmod +x mvnw
+          snyk test --severity-threshold=high \
+            --json-file-output=snyk-report.json \
+            --sarif-file-output=snyk-sca.sarif
+
+      - name: Snyk Code - análisis estático del código (SAST)
+        id: sast
+        continue-on-error: true
+        run: snyk code test --severity-threshold=high --sarif-file-output=snyk-code.sarif
+
+      - name: Upload Snyk JSON Report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: snyk-report
+          path: |
+            snyk-report.json
+            snyk-*.sarif
+          if-no-files-found: warn
+
+      - name: Publicar hallazgos SCA en GitHub Security
+        if: always() && hashFiles('snyk-sca.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: snyk-sca.sarif
+          category: snyk-open-source
+
+      - name: Publicar hallazgos SAST en GitHub Security
+        if: always() && hashFiles('snyk-code.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: snyk-code.sarif
+          category: snyk-code
+
+      - name: Snyk monitor (monitoreo continuo y alertas por correo)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: snyk monitor --project-name=msinventario --target-reference=main
+
+      - name: Quality gate de seguridad (BLOQUEO)
+        run: |
+          {
+            echo "### Quality gate de seguridad (umbral: severidad alta)"
+            echo "| Análisis | Resultado |"
+            echo "|---|---|"
+            echo "| Snyk Open Source (dependencias) | ${{ steps.sca.outcome }} |"
+            echo "| Snyk Code (SAST) | ${{ steps.sast.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.sca.outcome }}" != "success" ] || [ "${{ steps.sast.outcome }}" != "success" ]; then
+            echo "::error title=Seguridad::Se encontraron vulnerabilidades de severidad alta o crítica. Pipeline bloqueado."
+            exit 1
+          fi
+
+  # ===========================================================================
+  # 1. Pruebas unitarias e integración + cobertura con JaCoCo
+  #    "mvnw verify" falla si una prueba falla o si la cobertura de líneas
+  #    baja del mínimo definido en el pom.xml (cobertura.minima = 70 %).
   # ===========================================================================
   test:
     name: Run Tests
@@ -43,6 +157,8 @@ jobs:
     permissions:
       contents: read
       checks: write
+    outputs:
+      cobertura: ${{ steps.cobertura.outputs.porcentaje }}   # se envía al dashboard después del despliegue
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -54,18 +170,37 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven      # cachea ~/.m2 entre ejecuciones
 
-      - name: Build and test
+      - name: Build and test (pruebas + reporte JaCoCo + cobertura mínima 70 %)
         run: |
           chmod +x mvnw
           ./mvnw clean verify -B -ntp
 
       - name: Publicar resultados de pruebas
         if: always()
-        uses: mikepenz/action-junit-report@v6
+        uses: mikepenz/action-junit-report@6ef3fdcfcd5f0b5d14df3e659ef19b8c6820f93d # v6.6.1
         with:
           report_paths: target/surefire-reports/TEST-*.xml
           detailed_summary: true
           include_passed: true
+
+      - name: Resumen de cobertura (JaCoCo)
+        id: cobertura
+        if: always()
+        run: |
+          CSV=target/site/jacoco/jacoco.csv
+          if [ -f "$CSV" ]; then
+            read -r MISS COV < <(awk -F, 'NR>1 {m+=$8; c+=$9} END {print m, c}' "$CSV")
+            PCT=$(awk -v c="$COV" -v m="$MISS" 'BEGIN {printf "%.1f", (c*100)/(c+m)}')
+            echo "porcentaje=$PCT" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Cobertura de pruebas (JaCoCo)"
+              echo "| Métrica | Valor |"
+              echo "|---|---|"
+              echo "| Líneas cubiertas | $COV |"
+              echo "| Líneas sin cubrir | $MISS |"
+              echo "| **Cobertura de líneas** | **$PCT %** (mínimo exigido: 70 %) |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload test reports
         if: always()
@@ -74,12 +209,241 @@ jobs:
           name: test-reports
           path: target/surefire-reports/
 
+      - name: Upload JaCoCo Report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+
+  # ===========================================================================
+  # Solo en Pull Requests: bloquea dependencias nuevas con vulnerabilidades
+  # ===========================================================================
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  # ===========================================================================
+  # 1b. Análisis de calidad con SonarCloud (opcional: se omite si no hay SONAR_TOKEN)
+  #     Usa el reporte de JaCoCo para medir la cobertura y espera el Quality Gate.
+  # ===========================================================================
+  sonar-analysis:
+    name: SonarCloud Analysis
+    needs: [test, snyk-scan]   # Solo se ejecuta si pasaron las pruebas y la seguridad
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}   # Token SonarCloud desde Secrets
+    steps:
+      - name: Verificar configuración de SonarCloud
+        id: cfg
+        run: |
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "::warning title=SonarCloud omitido::No existe el secreto SONAR_TOKEN; se omite el análisis de SonarCloud."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0          # SonarCloud necesita el historial completo (blame, código nuevo)
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Run SonarCloud Analysis (con Quality Gate)
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          # Por defecto SonarCloud crea el proyecto como <owner>_<repo> en la organización <owner>
+          KEY="${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_${REPO}}"
+          ORG="${SONAR_ORGANIZATION:-$OWNER}"
+          chmod +x mvnw
+          ./mvnw -B -ntp verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+            -Dsonar.projectKey="$KEY" \
+            -Dsonar.organization="$ORG" \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.qualitygate.wait=true
+
+
+  # ===========================================================================
+  # 1c. Validación de la configuración de observabilidad (EP3)
+  #     Revisa que la configuración de Prometheus, las reglas de alerta, los
+  #     manifiestos de Kubernetes y el dashboard sean válidos ANTES de desplegar.
+  # ===========================================================================
+  validar-monitoreo:
+    name: Validar Monitoreo (Prometheus, K8s, Grafana)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROMETHEUS_VERSION: "3.5.0"
+      PROMETHEUS_SHA256: "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a"
+      KUBECONFORM_VERSION: "0.7.0"
+      KUBECONFORM_SHA256: "c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Instalar promtool y kubeconform
+        run: |
+          # Solo HTTPS (TLS 1.2+) y verificación del checksum oficial antes de usar los binarios
+          curl --proto "=https" --tlsv1.2 -fsSL -o prometheus.tgz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  prometheus.tgz" | sha256sum -c -
+          tar xzf prometheus.tgz --strip-components=1 "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          curl --proto "=https" --tlsv1.2 -fsSL -o kubeconform.tgz \
+            "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c -
+          tar xzf kubeconform.tgz kubeconform
+          rm -f prometheus.tgz kubeconform.tgz
+          sudo install -m 0755 promtool kubeconform /usr/local/bin/
+
+      - name: Configuración de Prometheus y reglas de alerta (promtool)
+        run: |
+          promtool check config --syntax-only k8s/monitoreo/config/prometheus.yml
+          promtool check rules k8s/monitoreo/config/alertas.yml
+
+      - name: Manifiestos de Kubernetes (kustomize + kubeconform)
+        run: |
+          for dir in k8s k8s/monitoreo; do
+            echo "== $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -summary -
+          done
+
+      - name: Dashboard de Grafana (JSON válido y paneles mínimos)
+        run: |
+          D=k8s/monitoreo/config/dashboards/msinventario.json
+          jq -e '.uid == "msinventario"' "$D"
+          for titulo in "Cobertura de pruebas" "Tiempo de despliegue" "CPU por pod" "Memoria heap usada por pod" "Tasa de errores" "Logs de errores y advertencias"; do
+            jq -e --arg t "$titulo" 'any(.panels[]; .title == $t)' "$D" > /dev/null \
+              || { echo "::error::Falta el panel '$titulo' en el dashboard"; exit 1; }
+            echo "Panel '$titulo' OK"
+          done
+
+  # ===========================================================================
+  # 1d. Auditoría de cumplimiento (EP3 · Parte 2 · IE5 / IE6)
+  #     Corre en paralelo con las pruebas. Cualquier incumplimiento BLOQUEANTE
+  #     detiene el pipeline: no se construye la imagen ni se despliega.
+  #       - Gitleaks: secretos en el código y en TODO el historial de git
+  #       - Hadolint: buenas prácticas y seguridad del Dockerfile
+  #       - auditoria_cumplimiento.py: políticas propias (CIS, NSA/CISA, OWASP,
+  #         ISO 27001) sobre Kubernetes, Istio, la app, el pipeline y GitHub
+  # ===========================================================================
+  cumplimiento:
+    name: Auditoría de Cumplimiento
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write   # hallazgos de Gitleaks en la pestaña Security
+    env:
+      GITLEAKS_VERSION: "8.28.0"
+      GITLEAKS_SHA256: "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb"
+      HADOLINT_VERSION: "2.14.0"
+      HADOLINT_SHA256: "6bf226944684f56c84dd014e8b979d27425c0148f61b3bd99bcc6f39e9dc5a47"
+    steps:
+      - name: Checkout code (historial completo para Gitleaks)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Instalar Gitleaks y Hadolint (versión fija + checksum)
+        run: |
+          curl --proto "=https" -fsSL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          curl --proto "=https" -fsSL -o hadolint \
+            "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          echo "${HADOLINT_SHA256}  hadolint" | sha256sum -c -
+          sudo install -m 0755 gitleaks hadolint /usr/local/bin/
+          rm -f gitleaks gitleaks.tgz hadolint
+          pip install --quiet --only-binary :all: --require-hashes -r scripts/requirements-auditoria.txt
+
+      - name: Gitleaks - secretos en el código y en el historial
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          gitleaks git --config .gitleaks.toml --redact --verbose --exit-code 1 \
+            --report-format sarif --report-path gitleaks.sarif
+
+      - name: Hadolint - Dockerfile
+        id: hadolint
+        continue-on-error: true
+        run: hadolint --config .hadolint.yaml Dockerfile
+
+      - name: Auditoría de políticas (Kubernetes, Istio, app, pipeline, GitHub)
+        id: politicas
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/auditoria_cumplimiento.py --salida reporte-cumplimiento
+
+      - name: Publicar hallazgos de Gitleaks en GitHub Security
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Guardar reporte de cumplimiento (auditoría)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reporte-cumplimiento
+          path: |
+            reporte-cumplimiento/
+            gitleaks.sarif
+          retention-days: 90     # evidencia de auditoría
+          if-no-files-found: warn
+
+      - name: Quality gate de cumplimiento (BLOQUEO)
+        run: |
+          {
+            echo "### Quality gate de cumplimiento"
+            echo "| Control | Resultado |"
+            echo "|---|---|"
+            echo "| Gitleaks (secretos) | ${{ steps.gitleaks.outcome }} |"
+            echo "| Hadolint (Dockerfile) | ${{ steps.hadolint.outcome }} |"
+            echo "| Políticas de cumplimiento | ${{ steps.politicas.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.gitleaks.outcome }}" != "success" ] || [ "${{ steps.hadolint.outcome }}" != "success" ] \
+             || [ "${{ steps.politicas.outcome }}" != "success" ]; then
+            echo "::error title=Cumplimiento::El commit no cumple las políticas. Pipeline detenido: no se construye ni se despliega."
+            exit 1
+          fi
+
   # ===========================================================================
   # 2. Empaquetado de la aplicación
   # ===========================================================================
   build:
     name: Build Jar
-    needs: test   # Solo se ejecuta si pasan las pruebas
+    # Solo se ejecuta si pasan las pruebas, el análisis de seguridad y el de calidad
+    needs: [test, snyk-scan, sonar-analysis, validar-monitoreo, cumplimiento]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -115,6 +479,7 @@ jobs:
     permissions:
       contents: read
       packages: write          # publicar en GitHub Container Registry (GHCR)
+      security-events: write   # publicar hallazgos de Snyk Container en la pestaña Security
     outputs:
       image: ${{ steps.vars.outputs.image }}
       tag: ${{ steps.vars.outputs.tag }}
@@ -128,11 +493,11 @@ jobs:
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/msinventario" >> "$GITHUB_OUTPUT"
           echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Metadatos y etiquetas (sha, rama, latest)
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.vars.outputs.image }}
           tags: |
@@ -142,15 +507,61 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build Docker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}   # incluye el commit (org.opencontainers.image.revision)
+          # Trazabilidad (EP3): la app expone el commit en /actuator/info y en inventario_build_info
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            APP_VERSION=${{ steps.vars.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Install Snyk CLI (versión fija + verificación de checksum)
+        run: |
+          curl --proto "=https" --tlsv1.2 -fsSL -o snyk "https://static.snyk.io/cli/v${SNYK_VERSION}/snyk-linux"
+          echo "${SNYK_SHA256}  snyk" | sha256sum -c -
+          sudo install -m 0755 snyk /usr/local/bin/snyk
+          rm snyk
+
+      - name: Snyk Container - vulnerabilidades en la imagen
+        id: container
+        continue-on-error: true   # el bloqueo se aplica en el quality gate, después de guardar el reporte
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          snyk container test "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}" \
+            --file=Dockerfile --severity-threshold=high \
+            --json-file-output=snyk-container-report.json \
+            --sarif-file-output=snyk-container.sarif
+
+      - name: Upload Snyk Container Report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: snyk-container-report
+          path: snyk-container-report.json
+          if-no-files-found: warn
+
+      - name: Publicar hallazgos de la imagen en GitHub Security
+        if: always() && hashFiles('snyk-container.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: snyk-container.sarif
+          category: snyk-container
+
+      - name: Quality gate de la imagen (BLOQUEO)
+        run: |
+          echo "| Snyk Container (imagen) | ${{ steps.container.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.container.outcome }}" != "success" ]; then
+            echo "::error title=Imagen insegura::La imagen tiene vulnerabilidades altas o críticas. No se publica."
+            exit 1
+          fi
 
       - name: Prueba de humo de la imagen (/actuator/health)
         run: |
@@ -168,7 +579,7 @@ jobs:
 
       - name: Login en GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v4
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -209,7 +620,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -250,3 +661,250 @@ jobs:
       - name: Bajar entorno
         if: always()
         run: docker compose down -v
+
+  # ===========================================================================
+  # 5. Despliegue automático en Kubernetes (clúster kind = producción simulada)
+  #    + stack de observabilidad (EP3). Solo en push a main (o ejecución manual)
+  #    y después de que staging pase: usa exactamente la misma imagen publicada.
+  # ===========================================================================
+  deploy-k8s:
+    name: Deploy Kubernetes (kind) + Observabilidad
+    needs: [test, snyk-scan, sonar-analysis, cumplimiento, docker-image, deploy-staging]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production   # historial de despliegues en Settings > Environments
+    permissions:
+      contents: read
+      packages: read           # descargar la imagen desde GHCR
+      actions: read            # leer la hora de inicio del workflow (duración del pipeline)
+    env:
+      IMAGE: ${{ needs.docker-image.outputs.image }}
+      TAG: ${{ needs.docker-image.outputs.tag }}
+      GIT_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Crear clúster Kubernetes (kind)
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          cluster_name: inventario
+
+      - name: Login en GitHub Container Registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cargar la imagen publicada en el clúster
+        run: |
+          docker pull "$IMAGE:$TAG"
+          kind load docker-image "$IMAGE:$TAG" --name inventario
+
+      - name: Instalar metrics-server (necesario para el HPA)
+        continue-on-error: true
+        run: |
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+          kubectl -n kube-system patch deployment metrics-server --type=json \
+            -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+
+      - name: Desplegar monitoreo + microservicio (mide el tiempo de despliegue)
+        id: despliegue
+        env:
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: bash scripts/desplegar-k8s.sh
+
+      - name: Istio (ambient) + Kiali + políticas de la malla
+        run: bash scripts/instalar-istio.sh
+
+      - name: Prueba de humo a través del Service
+        run: |
+          kubectl -n inventario port-forward svc/msinventario 8081:80 > port-forward.log 2>&1 &
+          bash scripts/smoke-test.sh http://localhost:8081
+
+      - name: Prueba de escalabilidad (escalar a 3 réplicas)
+        run: |
+          kubectl -n inventario scale deployment/msinventario --replicas=3
+          kubectl -n inventario rollout status deployment/msinventario --timeout=300s
+          LISTAS=$(kubectl -n inventario get deployment msinventario -o jsonpath='{.status.readyReplicas}')
+          echo "Réplicas listas: $LISTAS"
+          [ "$LISTAS" -ge 3 ] || { echo "::error::No se alcanzaron 3 réplicas listas"; exit 1; }
+
+      - name: Verificar observabilidad (métricas, logs, alertas y dashboard)
+        run: bash scripts/verificar-observabilidad.sh
+
+      - name: Verificar políticas de la malla (mTLS, autorización, Kiali)
+        run: bash scripts/verificar-malla.sh
+
+      - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COBERTURA: ${{ needs.test.outputs.cobertura }}
+          TIEMPO_DESPLIEGUE: ${{ steps.despliegue.outputs.tiempo_despliegue }}
+          ENTORNO: kind
+          QUALITY_GATES: >-
+            pruebas_y_cobertura=${{ needs.test.result }}
+            seguridad_snyk=${{ needs.snyk-scan.result }}
+            calidad_sonarcloud=${{ needs.sonar-analysis.result }}
+            cumplimiento=${{ needs.cumplimiento.result }}
+            imagen_segura=${{ needs.docker-image.result }}
+            staging=${{ needs.deploy-staging.result }}
+            malla_istio=success
+        run: |
+          INICIO_ISO=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .run_started_at)
+          export PIPELINE_INICIO=$(date -d "$INICIO_ISO" +%s)
+          bash scripts/publicar-metricas-cicd.sh
+
+      - name: Captura del dashboard de Grafana (evidencia)
+        continue-on-error: true
+        run: |
+          sleep 45   # deja pasar algunos scrapes para que los gráficos tengan datos
+          kubectl -n monitoreo port-forward svc/grafana 3000:3000 > /dev/null 2>&1 &
+          sleep 5
+          mkdir -p evidencia-observabilidad
+          google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1600,3000 \
+            --virtual-time-budget=25000 --screenshot=evidencia-observabilidad/dashboard-grafana.png \
+            "http://localhost:3000/d/msinventario?orgId=1&kiosk&from=now-15m&to=now"
+          ls -la evidencia-observabilidad
+
+      - name: Evidencia del despliegue
+        if: always()
+        run: |
+          {
+            echo "### Despliegue en Kubernetes (kind)"
+            echo "Imagen: \`${IMAGE}:${TAG}\` · Commit: \`${GITHUB_SHA}\` · Tiempo de despliegue: ${{ steps.despliegue.outputs.tiempo_despliegue }} s"
+            echo '```'
+            kubectl -n inventario get deploy,rs,pods,svc,hpa,pdb -o wide 2>&1 || true
+            echo
+            kubectl -n inventario rollout history deployment/msinventario 2>&1 || true
+            echo
+            kubectl -n monitoreo get deploy,pods,svc 2>&1 || true
+            echo
+            kubectl -n inventario get peerauthentication,authorizationpolicy 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnóstico en caso de falla
+        if: failure()
+        run: |
+          kubectl get events -A --sort-by=.lastTimestamp | tail -60 || true
+          kubectl -n inventario describe pods || true
+          kubectl -n inventario logs deploy/msinventario --tail=200 || true
+          for d in prometheus loki alloy grafana pushgateway; do
+            echo "== $d"; kubectl -n monitoreo logs "deploy/$d" --tail=60 || true
+          done
+          kubectl -n istio-system get pods || true
+          kubectl -n istio-system logs ds/ztunnel --tail=80 || true
+
+      - name: Guardar manifiesto desplegado y evidencia de observabilidad
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-observabilidad
+          path: |
+            manifiesto-renderizado.yaml
+            metricas-cicd.txt
+            evidencia-observabilidad/
+            evidencia-cumplimiento/
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # 6. Despliegue en un clúster Kubernetes REAL en la nube (EP3, IE2)
+  #    Se activa cuando existe el secreto KUBECONFIG_B64 (kubeconfig en base64
+  #    del clúster: k3s en AWS EC2, EKS, AKS, GKE...). Si no existe, se omite.
+  #    El monitoreo queda corriendo en la nube con historial en Prometheus.
+  # ===========================================================================
+  deploy-nube:
+    name: Deploy Nube (Kubernetes) + Observabilidad
+    needs: [test, snyk-scan, sonar-analysis, cumplimiento, docker-image, deploy-k8s]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: nube
+    permissions:
+      contents: read
+      actions: read
+    env:
+      IMAGE: ${{ needs.docker-image.outputs.image }}
+      TAG: ${{ needs.docker-image.outputs.tag }}
+      GIT_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+    steps:
+      - name: Verificar si hay un clúster en la nube configurado
+        id: cfg
+        run: |
+          if [ -z "$KUBECONFIG_B64" ]; then
+            echo "::notice title=Nube omitida::No existe el secreto KUBECONFIG_B64; el despliegue en la nube se omite (ver docs/EP3-observabilidad.md)."
+            echo "habilitado=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "habilitado=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.cfg.outputs.habilitado == 'true'
+        uses: actions/checkout@v7
+
+      - name: Configurar acceso al clúster
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: |
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+          kubectl version
+          kubectl get nodes -o wide
+
+      - name: Desplegar monitoreo + microservicio
+        id: despliegue
+        if: steps.cfg.outputs.habilitado == 'true'
+        env:
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: bash scripts/desplegar-k8s.sh
+
+      - name: Istio (ambient) + Kiali + políticas de la malla
+        if: steps.cfg.outputs.habilitado == 'true'
+        env:
+          ISTIO_PLATFORM: k3s     # k3s guarda la configuración CNI en rutas propias
+        run: bash scripts/instalar-istio.sh
+
+      - name: Verificar observabilidad
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: bash scripts/verificar-observabilidad.sh
+
+      - name: Verificar políticas de la malla
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: bash scripts/verificar-malla.sh
+
+
+      - name: Publicar métricas del pipeline en Prometheus (Pushgateway)
+        if: steps.cfg.outputs.habilitado == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COBERTURA: ${{ needs.test.outputs.cobertura }}
+          TIEMPO_DESPLIEGUE: ${{ steps.despliegue.outputs.tiempo_despliegue }}
+          ENTORNO: nube
+          QUALITY_GATES: >-
+            pruebas_y_cobertura=${{ needs.test.result }}
+            seguridad_snyk=${{ needs.snyk-scan.result }}
+            calidad_sonarcloud=${{ needs.sonar-analysis.result }}
+            cumplimiento=${{ needs.cumplimiento.result }}
+            imagen_segura=${{ needs.docker-image.result }}
+            kubernetes_kind=${{ needs.deploy-k8s.result }}
+        run: |
+          INICIO_ISO=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .run_started_at)
+          export PIPELINE_INICIO=$(date -d "$INICIO_ISO" +%s)
+          bash scripts/publicar-metricas-cicd.sh
+
+      - name: Guardar evidencia
+        if: always() && steps.cfg.outputs.habilitado == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidencia-nube
+          path: |
+            manifiesto-renderizado.yaml
+            metricas-cicd.txt
+            evidencia-observabilidad/
+          if-no-files-found: warn

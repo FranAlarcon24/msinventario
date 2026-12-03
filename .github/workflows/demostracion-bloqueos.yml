@@ -1,0 +1,151 @@
+# =============================================================================
+# Demostración de bloqueos (EP3 · IE6)
+#
+# Inyecta, en una copia temporal del código dentro del runner (NUNCA en el
+# repositorio), una falla crítica de seguridad o de calidad y ejecuta EL MISMO
+# control que usa el pipeline principal. El job pasa en verde solo si el
+# control DETECTÓ la falla y habría detenido el pipeline.
+#
+# Cómo ejecutarlo: Actions → "Demostración de bloqueos" → Run workflow
+# =============================================================================
+name: Demostración de bloqueos
+
+on:
+  workflow_dispatch:
+    inputs:
+      escenario:
+        description: "Escenario a demostrar"
+        type: choice
+        default: todos
+        options: [todos, secreto, dependencia-vulnerable, prueba-fallida, cobertura-baja, contenedor-root, politica-k8s, sin-mtls, endpoint-sensible]
+
+permissions:
+  contents: read
+
+jobs:
+  # El contexto "matrix" no está disponible en el "if" de un job, por eso el
+  # filtro por escenario se hace aquí y el job "demostrar" recibe la lista ya filtrada.
+  preparar:
+    name: Seleccionar escenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      escenarios: ${{ steps.filtro.outputs.escenarios }}
+    steps:
+      - id: filtro
+        env:
+          ELEGIDO: ${{ inputs.escenario }}
+        run: |
+          TODOS='[
+            {"escenario":"secreto","control":"Gitleaks (job Auditoría de Cumplimiento)","falla":"Se escribe una clave de AWS en application.properties"},
+            {"escenario":"dependencia-vulnerable","control":"Snyk Open Source (job Snyk Security Scan)","falla":"Se vuelve a Tomcat 11.0.24, con vulnerabilidades críticas conocidas"},
+            {"escenario":"prueba-fallida","control":"JUnit (job Run Tests)","falla":"Se agrega una prueba que falla"},
+            {"escenario":"cobertura-baja","control":"JaCoCo check ≥ 70 % (job Run Tests)","falla":"Se agrega código sin pruebas que baja la cobertura"},
+            {"escenario":"contenedor-root","control":"Auditoría DOC-01 (job Auditoría de Cumplimiento)","falla":"Se elimina USER del Dockerfile (la imagen correría como root)"},
+            {"escenario":"politica-k8s","control":"Auditoría K8S-01/K8S-02 (job Auditoría de Cumplimiento)","falla":"Se quitan los límites de recursos y se permite escalar privilegios"},
+            {"escenario":"sin-mtls","control":"Auditoría MESH-01 (job Auditoría de Cumplimiento)","falla":"Se cambia el mTLS de STRICT a PERMISSIVE"},
+            {"escenario":"endpoint-sensible","control":"Auditoría APP-01 (job Auditoría de Cumplimiento)","falla":"Se exponen todos los endpoints de Actuator (env, heapdump)"}
+          ]'
+          LISTA=$(echo "$TODOS" | jq -c --arg e "$ELEGIDO" '[.[] | select($e == "todos" or .escenario == $e)]')
+          echo "Escenarios a demostrar: $LISTA"
+          echo "escenarios=$LISTA" >> "$GITHUB_OUTPUT"
+
+  demostrar:
+    name: "Bloqueo: ${{ matrix.escenario }}"
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.preparar.outputs.escenarios) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        if: contains(fromJSON('["dependencia-vulnerable","prueba-fallida","cobertura-baja"]'), matrix.escenario)
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: "Inyectar la falla: ${{ matrix.falla }}"
+        run: |
+          case "${{ matrix.escenario }}" in
+            secreto)
+              # Clave con formato real de AWS (generada al azar, no es válida en ninguna cuenta)
+              KEY="AKIA$(tr -dc 'A-Z2-7' < /dev/urandom | head -c 16)"
+              SECRET="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 40)"
+              printf 'aws.access-key=%s\naws.secret-key=%s\n' "$KEY" "$SECRET" >> src/main/resources/application.properties ;;
+            dependencia-vulnerable)
+              sed -i 's|<tomcat.version>.*</tomcat.version>|<tomcat.version>11.0.24</tomcat.version>|' pom.xml ;;
+            prueba-fallida)
+              mkdir -p src/test/java/com/duoc/msinventario2
+              cat > src/test/java/com/duoc/msinventario2/DemoFallaTest.java <<'JAVA'
+          package com.duoc.msinventario2;
+          import org.junit.jupiter.api.Test;
+          import static org.assertj.core.api.Assertions.assertThat;
+          class DemoFallaTest {
+              @Test void reglaDeNegocioRota() { assertThat(1 + 1).as("Regresión simulada").isEqualTo(3); }
+          }
+          JAVA
+              ;;
+            cobertura-baja)
+              { echo 'package com.duoc.msinventario2;'; echo 'public class CodigoSinPruebas {';
+                for i in $(seq 1 120); do echo "  public int metodo$i(int x) { int y = x * $i; if (y > 10) { y -= 3; } return y; }"; done
+                echo '}'; } > src/main/java/com/duoc/msinventario2/CodigoSinPruebas.java ;;
+            contenedor-root)
+              sed -i '/^USER /d' Dockerfile ;;
+            politica-k8s)
+              yq -i 'del(.spec.template.spec.containers[0].resources) | .spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation = true' k8s/deployment.yaml ;;
+            sin-mtls)
+              yq -i '.spec.mtls.mode = "PERMISSIVE"' k8s/istio/peer-authentication.yaml ;;
+            endpoint-sensible)
+              sed -i 's|^management.endpoints.web.exposure.include=.*|management.endpoints.web.exposure.include=*|' src/main/resources/application.properties ;;
+          esac
+          echo "Cambio inyectado (solo en este runner):"
+          git --no-pager diff --stat; git status --short
+
+      - name: "Ejecutar el control: ${{ matrix.control }}"
+        id: control
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          case "${{ matrix.escenario }}" in
+            secreto)
+              curl --proto "=https" --tlsv1.2 -fsSL -o gitleaks.tgz \
+                https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
+              echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  gitleaks.tgz" | sha256sum -c -
+              tar xzf gitleaks.tgz gitleaks
+              ./gitleaks dir --config .gitleaks.toml --redact --verbose --exit-code 1 src ;;
+            dependencia-vulnerable)
+              [ -n "$SNYK_TOKEN" ] || { echo "Falta SNYK_TOKEN"; exit 2; }
+              # Mismo CLI de Snyk que el pipeline principal: versión fija y checksum verificado
+              curl --proto "=https" --tlsv1.2 -fsSL -o snyk https://static.snyk.io/cli/v1.1308.3/snyk-linux
+              echo "5f323f45885341ea1473639859271925912ece82a2f77bc146bb4468f9838840  snyk" | sha256sum -c -
+              chmod +x snyk && chmod +x mvnw
+              ./snyk auth "$SNYK_TOKEN" > /dev/null
+              ./snyk test --severity-threshold=high ;;
+            prueba-fallida|cobertura-baja)
+              chmod +x mvnw && ./mvnw -B -ntp clean verify ;;
+            *)
+              pip install --quiet --only-binary :all: --require-hashes -r scripts/requirements-auditoria.txt
+              python3 scripts/auditoria_cumplimiento.py --salida reporte ;;
+          esac
+
+      - name: Resultado de la demostración
+        run: |
+          RES="${{ steps.control.outcome }}"
+          {
+            echo "### Escenario: ${{ matrix.escenario }}"
+            echo "| Falla inyectada | Control | ¿Detuvo el pipeline? |"
+            echo "|---|---|---|"
+            if [ "$RES" = "failure" ]; then
+              echo "| ${{ matrix.falla }} | ${{ matrix.control }} | ✅ Sí: el job falla y los jobs siguientes (build, imagen, despliegues) no se ejecutan |"
+            else
+              echo "| ${{ matrix.falla }} | ${{ matrix.control }} | ❌ No lo detectó |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$RES" = "failure" ] || { echo "::error::El control NO detectó la falla '${{ matrix.escenario }}'"; exit 1; }
+          echo "El control detectó la falla y bloquea el pipeline."

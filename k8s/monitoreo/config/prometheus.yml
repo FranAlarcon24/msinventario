@@ -1,0 +1,80 @@
+# Configuración de Prometheus (EP3)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: inventario
+
+rule_files:
+  - /etc/prometheus/alertas.yml
+
+scrape_configs:
+  # Microservicio: descubre automáticamente cada pod del namespace "inventario"
+  # que tenga la anotación prometheus.io/scrape: "true". Al escalar (HPA) los
+  # pods nuevos se agregan solos; los que mueren desaparecen.
+  - job_name: msinventario
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [inventario]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        action: replace
+        target_label: __metrics_path__
+        regex: (.+)
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+      - source_labels: [__meta_kubernetes_pod_annotation_inventario_commit]
+        target_label: commit
+
+  # Malla de servicios Istio (ztunnel e istiod): métricas de tráfico entre
+  # servicios (istio_tcp_*) que usa Kiali para dibujar el grafo.
+  - job_name: istio
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [istio-system]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        action: replace
+        target_label: __metrics_path__
+        regex: (.+)
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # Métricas del pipeline CI/CD enviadas al Pushgateway.
+  # honor_labels conserva las etiquetas que envía el pipeline (commit, entorno, etc.)
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway.monitoreo.svc:9091"]
+
+  # Salud del propio stack de monitoreo
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: loki
+    static_configs:
+      - targets: ["loki.monitoreo.svc:3100"]

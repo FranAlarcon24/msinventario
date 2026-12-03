@@ -1,0 +1,100 @@
+# Reglas de alerta: detectan anomalías del microservicio automáticamente.
+# Se ven en Prometheus (Alerts) y en el panel "Alertas activas" de Grafana.
+groups:
+  - name: msinventario-disponibilidad
+    rules:
+      - alert: MicroservicioCaido
+        expr: up{job="msinventario"} == 0
+        for: 1m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "El pod {{ $labels.pod }} no responde"
+          descripcion: "Prometheus no puede leer /actuator/prometheus del pod {{ $labels.pod }} hace más de 1 minuto."
+
+      - alert: SinReplicasDisponibles
+        expr: absent(up{job="msinventario"} == 1)
+        for: 1m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "No hay ninguna réplica de msinventario disponible"
+          descripcion: "El servicio está completamente caído."
+
+      - alert: PocasReplicas
+        expr: count(up{job="msinventario"} == 1) < 2
+        for: 5m
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "msinventario funciona con menos de 2 réplicas"
+          descripcion: "Se perdió la alta disponibilidad: solo {{ $value }} réplica(s) activa(s)."
+
+  - name: msinventario-errores-y-latencia
+    rules:
+      - alert: TasaErrores5xxAlta
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="msinventario", status=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(http_server_requests_seconds_count{job="msinventario"}[5m])), 0.001)
+            > 0.05
+        for: 2m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Más del 5 % de las peticiones terminan en error 5xx"
+          descripcion: "Tasa de errores 5xx actual: {{ $value | humanizePercentage }}."
+
+      - alert: LatenciaP95Alta
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_server_requests_seconds_bucket{job="msinventario", uri!~"/actuator.*"}[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "El 5 % de las peticiones más lentas tarda más de 1 segundo"
+          descripcion: "Latencia p95 actual: {{ $value | humanizeDuration }}."
+
+  - name: msinventario-recursos
+    rules:
+      - alert: MemoriaHeapAlta
+        expr: |
+          sum by (pod) (jvm_memory_used_bytes{job="msinventario", area="heap"})
+            /
+          sum by (pod) (jvm_memory_max_bytes{job="msinventario", area="heap"} > 0)
+            > 0.85
+        for: 5m
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "El heap de la JVM del pod {{ $labels.pod }} supera el 85 %"
+          descripcion: "Uso actual: {{ $value | humanizePercentage }}. Riesgo de OutOfMemoryError."
+
+      - alert: CPUAlta
+        expr: avg by (pod) (process_cpu_usage{job="msinventario"}) > 0.8
+        for: 5m
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "El pod {{ $labels.pod }} usa más del 80 % de CPU"
+          descripcion: "Uso actual: {{ $value | humanizePercentage }}. El HPA debería escalar."
+
+      - alert: ReiniciosFrecuentes
+        expr: changes(process_start_time_seconds{job="msinventario"}[15m]) > 2
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "El pod {{ $labels.pod }} se reinició más de 2 veces en 15 minutos"
+          descripcion: "Posible crash loop. Revisar los logs en Grafana (panel de logs)."
+
+  - name: pipeline-cicd
+    rules:
+      - alert: CoberturaBajoUmbral
+        expr: cicd_cobertura_pruebas_porcentaje < 70
+        labels:
+          severidad: advertencia
+        annotations:
+          resumen: "La cobertura del último despliegue ({{ $value }} %) está bajo el 70 %"
+          descripcion: "Commit {{ $labels.commit }}."

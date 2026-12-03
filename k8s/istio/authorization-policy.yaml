@@ -1,0 +1,20 @@
+# Política MESH-02: "denegar por defecto". Solo pueden llamar al microservicio
+# las cargas de trabajo de la malla que vienen de:
+#   - inventario  (el propio namespace)
+#   - monitoreo   (Prometheus lee /actuator/prometheus)
+#   - istio-system (gateway de entrada, si se usa)
+# Cualquier otro origen recibe la conexión rechazada, aunque use mTLS.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: msinventario-permitidos
+  namespace: inventario
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: msinventario
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["inventario", "monitoreo", "istio-system"]

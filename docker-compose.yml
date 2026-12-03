@@ -21,6 +21,9 @@ services:
     environment:
       # La JVM usa como máximo el 75 % de la memoria asignada al contenedor
       JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75.0"
+      APP_ENV: staging
+      # Logs en JSON (ECS) con requestId para poder correlacionarlos
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/actuator/health"]
       interval: 10s

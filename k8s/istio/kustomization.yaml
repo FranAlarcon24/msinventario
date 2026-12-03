@@ -1,0 +1,16 @@
+# =============================================================================
+# Políticas de la malla de servicios Istio (EP3 · Parte 2 · cumplimiento)
+#
+# Istio en modo "ambient": el cifrado y la autorización los aplica ztunnel
+# (un proxy por nodo), sin sidecars dentro de los pods. Así los pods siguen
+# cumpliendo el perfil Pod Security "restricted" (el sidecar clásico necesita
+# privilegios NET_ADMIN que ese perfil rechaza).
+#
+# Uso (después de instalar Istio):  kubectl apply -k k8s/istio
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - peer-authentication.yaml
+  - authorization-policy.yaml

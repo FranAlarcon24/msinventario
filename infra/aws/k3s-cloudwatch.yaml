@@ -1,0 +1,215 @@
+# =============================================================================
+# Entorno en la nube (AWS Academy) para EP3 · Parte 1
+#
+#   EC2 (Amazon Linux 2023)
+#     ├─ k3s: Kubernetes certificado donde el pipeline despliega la app,
+#     │        Prometheus/Grafana/Loki y Istio/Kiali (job "Deploy Nube")
+#     └─ CloudWatch Agent: CPU, RAM, disco y logs de los contenedores
+#   CloudWatch
+#     ├─ Dashboard "msinventario-infra": CPU, RAM, disco, alarma y logs de errores
+#     └─ Alarmas: CPU > 50 % (5 min) y RAM > 85 %  ──>  SNS  ──> correo
+#
+# Crear:  CloudFormation → Create stack → subir este archivo
+#         (o: aws cloudformation deploy --template-file infra/aws/k3s-cloudwatch.yaml \
+#              --stack-name msinventario --parameter-overrides CorreoAlertas=correo@ejemplo.cl)
+# Usa el perfil LabInstanceProfile de AWS Academy (no crea roles IAM).
+# =============================================================================
+AWSTemplateFormatVersion: "2010-09-09"
+Description: msinventario - k3s en EC2 con CloudWatch Agent, dashboard y alarmas SNS (EP3 DevOps)
+
+Parameters:
+  TipoInstancia:
+    Type: String
+    Default: t3.large
+    AllowedValues: [t3.medium, t3.large, t3.xlarge]
+    Description: "k3s + app + Prometheus/Grafana/Loki + Istio necesitan al menos 4 GB (t3.medium); se recomienda t3.large"
+  CorreoAlertas:
+    Type: String
+    Description: Correo que recibe las alarmas (hay que confirmar la suscripción en el correo)
+  CidrAdministracion:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: "Rango de IP que puede usar la API de Kubernetes (6443, cifrada con TLS). GitHub Actions la necesita. Grafana se ve con kubectl port-forward (no se publica)"
+  PerfilInstancia:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil IAM existente con permisos para CloudWatch Agent y SSM
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  GrupoSeguridad:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: msinventario k3s - solo API de Kubernetes con TLS (sin SSH, acceso por Session Manager)
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 6443, ToPort: 6443, CidrIp: !Ref CidrAdministracion, Description: API de Kubernetes (pipeline) }
+      Tags: [{ Key: Name, Value: msinventario-k3s }]
+
+  Servidor:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref TipoInstancia
+      IamInstanceProfile: !Ref PerfilInstancia
+      SecurityGroupIds: [!GetAtt GrupoSeguridad.GroupId]
+      MetadataOptions: { HttpTokens: required }        # IMDSv2 obligatorio
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Tags: [{ Key: Name, Value: EC2-msinventario-k3s }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+          IP_PUBLICA=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)
+
+          # --- 1. CloudWatch Agent: métricas que EC2 no entrega (RAM, disco) + logs de contenedores
+          dnf install -y amazon-cloudwatch-agent
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<'JSON'
+          {
+            "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+            "metrics": {
+              "namespace": "CWAgent",
+              "append_dimensions": { "InstanceId": "${!aws:InstanceId}" },
+              "metrics_collected": {
+                "mem":  { "measurement": ["mem_used_percent"] },
+                "disk": { "measurement": ["disk_used_percent"], "resources": ["/"], "drop_device": true },
+                "cpu":  { "measurement": ["cpu_usage_user", "cpu_usage_system"], "totalcpu": true }
+              }
+            },
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    { "file_path": "/var/log/containers/msinventario-*_inventario_*.log",
+                      "log_group_name": "/msinventario/contenedores", "log_stream_name": "{instance_id}",
+                      "retention_in_days": 7 },
+                    { "file_path": "/var/log/messages",
+                      "log_group_name": "/msinventario/sistema", "log_stream_name": "{instance_id}",
+                      "retention_in_days": 7 }
+                  ]
+                }
+              }
+            }
+          }
+          JSON
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 \
+            -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json -s
+
+          # --- 2. k3s (Kubernetes). Traefik desactivado: los paneles se abren con kubectl port-forward.
+          curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="server --tls-san $IP_PUBLICA --disable traefik --write-kubeconfig-mode 600" sh -
+          until /usr/local/bin/kubectl get nodes; do sleep 5; done
+          echo "k3s listo en $IP_PUBLICA" > /root/k3s-listo.txt
+
+  TemaAlertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: SNS-Alertas-msinventario
+      DisplayName: Alertas msinventario
+
+  SuscripcionCorreo:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TemaAlertas
+      Protocol: email
+      Endpoint: !Ref CorreoAlertas
+
+  AlarmaCPU:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: msinventario-CPU-50
+      AlarmDescription: CPU promedio del nodo k3s sobre 50 % durante 5 minutos
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref Servidor }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref TemaAlertas]
+      OKActions: [!Ref TemaAlertas]
+
+  AlarmaMemoria:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: msinventario-RAM-85
+      AlarmDescription: RAM del nodo k3s sobre 85 % durante 5 minutos (métrica del CloudWatch Agent)
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions: [{ Name: InstanceId, Value: !Ref Servidor }]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching       # si el agente deja de enviar datos, también es una alerta
+      AlarmActions: [!Ref TemaAlertas]
+
+  FiltroErrores:
+    Type: AWS::Logs::MetricFilter
+    DependsOn: GrupoLogsContenedores
+    Properties:
+      LogGroupName: /msinventario/contenedores
+      FilterPattern: '"ERROR"'    # líneas de log JSON con nivel ERROR
+      MetricTransformations:
+        - { MetricNamespace: msinventario, MetricName: LogsError, MetricValue: "1", DefaultValue: 0 }
+
+  GrupoLogsContenedores:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /msinventario/contenedores
+      RetentionInDays: 7
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: msinventario-infra
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            { "type": "metric", "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": { "title": "CPU (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${Servidor}"]],
+                "yAxis": { "left": { "min": 0, "max": 100 } },
+                "annotations": { "horizontal": [{ "label": "Alarma 50 %", "value": 50, "color": "#d62728" }] } } },
+            { "type": "metric", "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": { "title": "Memoria RAM (%)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                "metrics": [["CWAgent", "mem_used_percent", "InstanceId", "${Servidor}"]],
+                "yAxis": { "left": { "min": 0, "max": 100 } },
+                "annotations": { "horizontal": [{ "label": "Alarma 85 %", "value": 85, "color": "#d62728" }] } } },
+            { "type": "metric", "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": { "title": "Almacenamiento / (%)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                "metrics": [[{ "expression": "SEARCH('{CWAgent,InstanceId,fstype,path} MetricName=\"disk_used_percent\" InstanceId=\"${Servidor}\" path=\"/\"', 'Average', 60)", "id": "disco", "label": "disk_used_percent /" }]],
+                "yAxis": { "left": { "min": 0, "max": 100 } } } },
+            { "type": "alarm", "x": 0, "y": 6, "width": 8, "height": 4,
+              "properties": { "title": "Estado de las alarmas", "alarms": ["${AlarmaCPU.Arn}", "${AlarmaMemoria.Arn}"] } },
+            { "type": "metric", "x": 8, "y": 6, "width": 16, "height": 4,
+              "properties": { "title": "Logs de nivel ERROR del microservicio (por minuto)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                "metrics": [["msinventario", "LogsError"]] } },
+            { "type": "log", "x": 0, "y": 10, "width": 24, "height": 8,
+              "properties": { "title": "Últimos errores y advertencias (CloudWatch Logs)", "region": "${AWS::Region}", "view": "table",
+                "query": "SOURCE '/msinventario/contenedores' | fields @timestamp, @message | filter @message like /\"level\":\"(ERROR|WARN)\"/ | sort @timestamp desc | limit 50" } }
+          ]
+        }
+
+Outputs:
+  InstanciaId:
+    Value: !Ref Servidor
+  IpPublica:
+    Value: !GetAtt Servidor.PublicIp
+  ObtenerKubeconfig:
+    Description: Ejecutar en Session Manager de la instancia y guardar la salida como secreto KUBECONFIG_B64 en GitHub
+    Value: !Sub "sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/${Servidor.PublicIp}/' | base64 -w0"
+  Grafana:
+    Description: Grafana no se publica en internet; se abre por el túnel cifrado de la API de Kubernetes
+    Value: "kubectl -n monitoreo port-forward svc/grafana 3000:3000  ->  http://localhost:3000"
+  Kiali:
+    Description: Kiali no se publica en internet; se abre por el túnel cifrado de la API de Kubernetes
+    Value: "kubectl -n istio-system port-forward svc/kiali 20001:20001  ->  http://localhost:20001/kiali"
+  DashboardCloudWatch:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/msinventario-infra"

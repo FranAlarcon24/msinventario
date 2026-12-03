@@ -1,0 +1,11 @@
+# Política MESH-01: todo el tráfico hacia el microservicio debe ir cifrado y
+# autenticado con mTLS. Una conexión en texto plano (desde fuera de la malla)
+# es RECHAZADA. Lo comprueba scripts/verificar-malla.sh en cada despliegue.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: mtls-estricto
+  namespace: inventario
+spec:
+  mtls:
+    mode: STRICT
