@@ -1,10 +1,25 @@
-FROM maven:3.9-eclipse-temurin-17 AS build
+# -----------------------------------------------------------------------------
+# Etapa 1 "dependencias": descarga las librerías una sola vez (queda en caché)
+# -----------------------------------------------------------------------------
+FROM maven:3.9-eclipse-temurin-17 AS dependencias
 WORKDIR /app
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
 COPY src ./src
-RUN mvn package -DskipTests -B
 
+# -----------------------------------------------------------------------------
+# Etapa 2 "test": ejecuta las pruebas unitarias y de integración DENTRO del
+# contenedor (mvn verify = mvn test + cobertura JaCoCo >= 70 % + empaquetado).
+# Si una prueba falla o baja la cobertura, esta etapa falla y la imagen final
+# NO se construye, porque el .jar solo existe si las pruebas pasaron.
+#   Solo pruebas:  docker build --target test .
+# -----------------------------------------------------------------------------
+FROM dependencias AS test
+RUN mvn verify -B
+
+# -----------------------------------------------------------------------------
+# Etapa 3: imagen final mínima (solo JRE + el .jar probado)
+# -----------------------------------------------------------------------------
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
 # Trazabilidad: el pipeline inyecta el commit y la versión; la app los expone en
@@ -18,7 +33,7 @@ LABEL org.opencontainers.image.revision=${GIT_COMMIT} \
       org.opencontainers.image.version=${APP_VERSION}
 # Aplica parches de seguridad de Alpine sobre la imagen base (ej. brotli CVE-2026-111497)
 RUN apk upgrade --no-cache && addgroup -S app && adduser -S app -G app
-COPY --from=build /app/target/*.jar app.jar
+COPY --from=test /app/target/*.jar app.jar
 USER app
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
