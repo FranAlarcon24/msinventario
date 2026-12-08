@@ -17,7 +17,7 @@
 # Artefactos generados: test-reports, jacoco-report, snyk-report, snyk-container-report, app-jar,
 #                       manifiesto-k8s, evidencia-observabilidad (EP3)
 # =============================================================================
-name: Spring Boot CI/CD Pipeline
+name: CI/CD
 
 on:
   push:
