@@ -173,6 +173,18 @@ Si faltan los secretos, el paso se omite con una advertencia.
 
 Se ejecutan en **staging**, en **Kubernetes** (antes de producción) y en la **nube** después de desplegar. *Deploy Nube* depende (`needs`) de `deploy-staging` y `deploy-k8s`: si una prueba de aceptación falla, producción no se toca. El resultado queda como tabla en el resumen de cada ejecución.
 
+#### Hallazgo de las pruebas de aceptación: datos en memoria por réplica
+
+La primera ejecución de las pruebas de aceptación en staging **falló en A3**: el producto se creó (201), pero al buscarlo la respuesta fue 404. La causa es que el microservicio guarda los productos **en memoria** (`ConcurrentHashMap` en `ProductoRepository`) y hay varias réplicas detrás del balanceador. El producto se creó en una réplica y la búsqueda llegó a otra. Las pruebas anteriores solo creaban y listaban, por eso no lo detectaban.
+
+| Opción | Evaluación |
+|---|---|
+| **Afinidad de sesión** (elegida) | nginx `ip_hash` y Service `sessionAffinity: ClientIP`: cada cliente va siempre a la misma réplica. Cambio pequeño y sin tocar el código |
+| Base de datos compartida (PostgreSQL + JPA) | Solución definitiva: todas las réplicas ven los mismos datos. Requiere cambios en Java, Compose, Kubernetes y pruebas |
+| Una sola réplica | Se descartó: pierde la alta disponibilidad y esconde el problema |
+
+**Limitación conocida:** con afinidad de sesión, un mismo cliente siempre ve datos consistentes, pero dos clientes distintos pueden ver inventarios distintos. Además, si se cae un pod se pierden sus datos. Para un uso real, el siguiente paso es la base de datos compartida.
+
 ## IE3 – Dashboard "msinventario – Observabilidad y CI/CD"
 
 Archivo: `k8s/monitoreo/config/dashboards/msinventario.json` (versionado, validado en el pipeline y cargado automáticamente).

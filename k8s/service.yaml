@@ -8,6 +8,14 @@ spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/name: msinventario
+  # Afinidad de sesión: cada cliente va siempre al mismo pod durante 3 horas.
+  # El microservicio guarda los productos en memoria (cada pod tiene sus propios
+  # datos); sin afinidad, un producto creado en un pod no se encuentra en otro.
+  # Limitación conocida: la solución definitiva es una base de datos compartida.
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
   ports:
     - name: http
       port: 80
