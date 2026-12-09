@@ -40,7 +40,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  JAVA_VERSION: "17"
+  JAVA_VERSION: "25"
   SNYK_VERSION: "1.1308.3"   # CLI de Snyk con versión fija (sin npm)
   SNYK_SHA256: "5f323f45885341ea1473639859271925912ece82a2f77bc146bb4468f9838840"
 

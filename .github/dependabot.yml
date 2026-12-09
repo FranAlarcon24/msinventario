@@ -28,7 +28,7 @@ updates:
       day: monday
     labels: [dependencias, docker]
     ignore:
-      # El JDK se mantiene en la versión LTS del proyecto (17); evita PRs a versiones no LTS
+      # El JDK se mantiene en la versión LTS del proyecto (25); evita PRs a versiones no LTS
       - dependency-name: eclipse-temurin
         update-types: [version-update:semver-major]
     commit-message:

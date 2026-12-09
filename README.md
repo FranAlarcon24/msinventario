@@ -3,7 +3,7 @@
 **Asignatura:** DOY0101 – Ingeniería DevOps · **Evaluación Parcial N°3 – Observabilidad y entornos reales en DevOps**
 **Integrantes:** Francisca Alarcón · Jaime Barrales
 
-Microservicio REST de inventario de productos (Java 17 + Spring Boot 4) con un pipeline CI/CD en GitHub Actions que incorpora observabilidad, métricas de calidad y políticas de cumplimiento automatizadas.
+Microservicio REST de inventario de productos (Java 25 LTS + Spring Boot 4) con un pipeline CI/CD en GitHub Actions que incorpora observabilidad, métricas de calidad y políticas de cumplimiento automatizadas.
 
 ## Entrega EP3
 
