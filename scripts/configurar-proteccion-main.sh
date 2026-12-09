@@ -13,6 +13,12 @@
 #   - Checks obligatorios en verde: pruebas, seguridad, calidad, cumplimiento, build e imagen
 #   - Sin force push y sin borrar la rama
 #   - Nadie puede saltarse las reglas (sin bypass)
+#
+# Rama develop (ruleset proteger-develop): solo por Pull Request, conversaciones
+# resueltas, sin force push y sin borrarla.
+#
+# Environments production y nube: solo despliegues desde main y con APROBACIÓN
+# MANUAL de un revisor (FranAlarcon24 o JaimeBarrales) antes de desplegar.
 # =============================================================================
 set -euo pipefail
 
@@ -61,14 +67,53 @@ else
   echo "$CUERPO" | gh api -X POST "repos/${REPO}/rulesets" --input - > /dev/null
 fi
 
-# Environments: producción y nube solo aceptan despliegues desde main
-for ENV in production nube; do
-  echo "Environment ${ENV}: solo despliegues desde main"
-  gh api -X PUT "repos/${REPO}/environments/${ENV}" --input - > /dev/null <<JSON
-{ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+# Ruleset de develop: integración solo por Pull Request
+DEV_NOMBRE="proteger-develop"
+DEV_CUERPO=$(cat <<JSON
+{
+  "name": "${DEV_NOMBRE}",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": { "ref_name": { "include": ["refs/heads/develop"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "pull_request", "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": true } }
+  ]
+}
 JSON
-  gh api -X POST "repos/${REPO}/environments/${ENV}/deployment-branch-policies" \
-    -f name=main -f type=branch > /dev/null 2>&1 || true
+)
+DEV_ID=$(gh api "repos/${REPO}/rulesets" --jq ".[] | select(.name == \"${DEV_NOMBRE}\") | .id")
+if [ -n "$DEV_ID" ]; then
+  echo "Actualizando ruleset ${DEV_NOMBRE} (${DEV_ID})"
+  echo "$DEV_CUERPO" | gh api -X PUT "repos/${REPO}/rulesets/${DEV_ID}" --input - > /dev/null
+else
+  echo "Creando ruleset ${DEV_NOMBRE}"
+  echo "$DEV_CUERPO" | gh api -X POST "repos/${REPO}/rulesets" --input - > /dev/null
+fi
+
+# Environments: producción y nube solo aceptan despliegues desde main y
+# requieren la aprobación de un revisor antes de ejecutar el job de despliegue
+REVISORES="${REVISORES:-FranAlarcon24 JaimeBarrales}"
+LISTA=""
+for U in $REVISORES; do
+  ID_U=$(gh api "users/${U}" --jq .id)
+  LISTA="${LISTA:+${LISTA},}{\"type\":\"User\",\"id\":${ID_U}}"
+done
+for ENV in production nube; do
+  echo "Environment ${ENV}: solo desde main, aprobación de: ${REVISORES}"
+  gh api -X PUT "repos/${REPO}/environments/${ENV}" --input - > /dev/null <<JSON
+{ "reviewers": [${LISTA}],
+  "prevent_self_review": false,
+  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+JSON
+  gh api -X POST "repos/${REPO}/environments/${ENV}/deployment-branch-policies"     -f name=main -f type=branch > /dev/null 2>&1 || true
 done
 
 echo "Listo. Reglas activas en main:"
