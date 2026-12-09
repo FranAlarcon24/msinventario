@@ -1,7 +1,7 @@
 # -----------------------------------------------------------------------------
 # Etapa 1 "dependencias": descarga las librerías una sola vez (queda en caché)
 # -----------------------------------------------------------------------------
-FROM maven:3.9-eclipse-temurin-17 AS dependencias
+FROM maven:3.10.0-eclipse-temurin-27 AS dependencias
 WORKDIR /app
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
