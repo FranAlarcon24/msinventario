@@ -102,7 +102,8 @@ Todos los despliegues dependen (`needs`) de las pruebas, Snyk, SonarCloud y la a
 | Quality Gate de SonarCloud en rojo | SonarCloud | Detenido antes del build |
 | Dockerfile inseguro, manifiesto inseguro, mTLS desactivado, Actuator expuesto | Auditoría de cumplimiento / Hadolint | Detenido antes del build |
 | Imagen con vulnerabilidades altas/críticas | Snyk Container | La imagen **no se publica** |
-| La app no arranca o falla la prueba de humo | Health check / smoke test | No se despliega a producción simulada |
+| Una prueba falla dentro del contenedor | Etapa `test` del Dockerfile | La imagen no se construye ni se publica |
+| La app no arranca o falla una prueba de aceptación | Health check / `smoke-test.sh` | No se despliega a producción (kind ni nube) |
 | mTLS o autorización no funcionan en el clúster | `verificar-malla.sh` | El job de despliegue falla |
 | Monitoreo no recibe métricas o logs | `verificar-observabilidad.sh` | El job de despliegue falla |
 | PR sin aprobación o con checks en rojo | Ruleset de `main` | GitHub **no permite fusionar** |
