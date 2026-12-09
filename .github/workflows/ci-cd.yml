@@ -17,12 +17,13 @@
 # Artefactos generados: test-reports, jacoco-report, snyk-report, snyk-container-report, app-jar,
 #                       manifiesto-k8s, evidencia-observabilidad (EP3)
 # =============================================================================
-name: Spring Boot CI/CD Pipeline
+name: CI/CD
 
 on:
   push:
     branches:
-      - main            # El pipeline completo (con publicación de la imagen) corre al hacer push a 'main'
+      - main            # Pipeline completo: imagen publicada + despliegue a producción (kind y nube)
+      - develop         # Integración continua: pruebas, seguridad, imagen y staging (NO producción)
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -90,7 +91,7 @@ jobs:
         id: sca
         continue-on-error: true   # el bloqueo se aplica en el último paso, después de guardar reportes
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           snyk test --severity-threshold=high \
             --json-file-output=snyk-report.json \
             --sarif-file-output=snyk-sca.sarif
@@ -172,7 +173,7 @@ jobs:
 
       - name: Build and test (pruebas + reporte JaCoCo + cobertura mínima 70 %)
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw clean verify -B -ntp
 
       - name: Publicar resultados de pruebas
@@ -280,7 +281,7 @@ jobs:
           # Por defecto SonarCloud crea el proyecto como <owner>_<repo> en la organización <owner>
           KEY="${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_${REPO}}"
           ORG="${SONAR_ORGANIZATION:-$OWNER}"
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw -B -ntp verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             -Dsonar.projectKey="$KEY" \
             -Dsonar.organization="$ORG" \
@@ -459,7 +460,7 @@ jobs:
 
       - name: Package application
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw clean package -DskipTests -B -ntp   # Empaqueta sin volver a ejecutar pruebas
 
       - name: Upload JAR artifact
@@ -473,7 +474,7 @@ jobs:
   # ===========================================================================
   docker-image:
     name: Docker Image (build, test, push)
-    needs: build
+    needs: build   # build depende de pruebas, Snyk, SonarCloud, auditoría y validación del monitoreo
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -494,6 +495,48 @@ jobs:
           echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Pruebas unitarias y de integración DENTRO del contenedor (etapa "test" del
+      # Dockerfile). Si fallan, este paso falla y la imagen final no se construye.
+      - name: Pruebas dentro del contenedor (docker build --target test)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          load: true
+          push: false
+          tags: msinventario:pruebas
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Resultados de las pruebas del contenedor
+        if: always()
+        run: |
+          mkdir -p reportes-contenedor
+          if docker image inspect msinventario:pruebas > /dev/null 2>&1; then
+            docker create --name pruebas msinventario:pruebas > /dev/null
+            docker cp pruebas:/app/target/surefire-reports reportes-contenedor/ || true
+            docker cp pruebas:/app/target/site/jacoco reportes-contenedor/ || true
+            docker rm pruebas > /dev/null
+            TOTAL=$(grep -ho 'tests="[0-9]*"' reportes-contenedor/surefire-reports/TEST-*.xml | grep -o '[0-9]*' | paste -sd+ | bc)
+            FALLAS=$(grep -ho 'failures="[0-9]*"' reportes-contenedor/surefire-reports/TEST-*.xml | grep -o '[0-9]*' | paste -sd+ | bc)
+            {
+              echo "### Pruebas dentro del contenedor (etapa \`test\` del Dockerfile)"
+              echo "| Pruebas ejecutadas | Fallidas | Resultado |"
+              echo "|---|---|---|"
+              echo "| ${TOTAL} | ${FALLAS} | ✅ la imagen final usa el .jar probado |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Pruebas dentro del contenedor: ❌ FALLARON, la imagen no se construye" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Guardar reportes de las pruebas del contenedor
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-contenedor
+          path: reportes-contenedor/
+          if-no-files-found: warn
 
       - name: Metadatos y etiquetas (sha, rama, latest)
         id: meta
@@ -600,13 +643,47 @@ jobs:
             echo "| Ejecución | [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Publicación en Docker Hub. Llega aquí solo si pasaron: pruebas (fuera y
+      # dentro del contenedor), Snyk, SonarCloud, auditoría, Snyk Container y el
+      # health check de la imagen. Credenciales en Secrets: DOCKERHUB_USERNAME y
+      # DOCKERHUB_TOKEN (token de acceso de Docker Hub con permiso Read & Write).
+      - name: Publicar en Docker Hub
+        if: github.event_name != 'pull_request'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          ORIGEN: ${{ steps.vars.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::warning title=Docker Hub omitido::Faltan los secretos DOCKERHUB_USERNAME y DOCKERHUB_TOKEN."
+            exit 0
+          fi
+          echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          DESTINO="docker.io/${DOCKERHUB_USERNAME,,}/msinventario"
+          PUBLICADAS=()
+          while read -r t; do
+            [ -n "$t" ] || continue
+            nuevo="${DESTINO}:${t##*:}"
+            docker tag "$t" "$nuevo"
+            docker push "$nuevo"
+            PUBLICADAS+=("\`$nuevo\`")
+          done <<< "$TAGS"
+          docker logout docker.io
+          {
+            echo "### Imagen publicada en Docker Hub"
+            echo "https://hub.docker.com/r/${DOCKERHUB_USERNAME,,}/msinventario"
+            echo
+            printf -- '- %s\n' "${PUBLICADAS[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # ===========================================================================
   # 4. Despliegue automático en entorno simulado (staging) con Docker Compose
   # ===========================================================================
   deploy-staging:
     name: Deploy Staging (Docker Compose)
     needs: docker-image
-    if: github.event_name != 'pull_request'   # Solo se despliega lo que llega a main
+    if: github.event_name != 'pull_request'   # main y develop se despliegan en staging
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: staging
@@ -632,7 +709,7 @@ jobs:
           docker compose up -d --no-build --wait --wait-timeout 300
           docker compose ps
 
-      - name: Prueba de humo
+      - name: Pruebas de aceptación (staging)
         run: bash scripts/smoke-test.sh http://localhost:8080
 
       - name: Prueba de escalabilidad (escalar a 3 réplicas)
@@ -670,7 +747,8 @@ jobs:
   deploy-k8s:
     name: Deploy Kubernetes (kind) + Observabilidad
     needs: [test, snyk-scan, sonar-analysis, cumplimiento, docker-image, deploy-staging]
-    if: github.event_name != 'pull_request'
+    # Producción solo desde main (develop llega hasta staging)
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production   # historial de despliegues en Settings > Environments
@@ -720,7 +798,7 @@ jobs:
       - name: Istio (ambient) + Kiali + políticas de la malla
         run: bash scripts/instalar-istio.sh
 
-      - name: Prueba de humo a través del Service
+      - name: Pruebas de aceptación a través del Service (requisito para producción)
         run: |
           kubectl -n inventario port-forward svc/msinventario 8081:80 > port-forward.log 2>&1 &
           bash scripts/smoke-test.sh http://localhost:8081
@@ -822,8 +900,10 @@ jobs:
   # ===========================================================================
   deploy-nube:
     name: Deploy Nube (Kubernetes) + Observabilidad
-    needs: [test, snyk-scan, sonar-analysis, cumplimiento, docker-image, deploy-k8s]
-    if: github.event_name != 'pull_request'
+    # Producción en la nube: solo desde main y SOLO si pasaron las pruebas de
+    # aceptación en staging (deploy-staging) y en Kubernetes (deploy-k8s)
+    needs: [test, snyk-scan, sonar-analysis, cumplimiento, docker-image, deploy-staging, deploy-k8s]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: nube
@@ -866,6 +946,12 @@ jobs:
         env:
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
         run: bash scripts/desplegar-k8s.sh
+
+      - name: Pruebas de aceptación en producción (nube)
+        if: steps.cfg.outputs.habilitado == 'true'
+        run: |
+          kubectl -n inventario port-forward svc/msinventario 8082:80 > /dev/null 2>&1 &
+          bash scripts/smoke-test.sh http://localhost:8082
 
       - name: Istio (ambient) + Kiali + políticas de la malla
         if: steps.cfg.outputs.habilitado == 'true'

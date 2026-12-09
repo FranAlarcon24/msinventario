@@ -296,8 +296,12 @@ def docker_usuario(_):
     usuarios = [l.split()[1] for l in final if l.upper().startswith("USER ")]
     if not usuarios or usuarios[-1] in ("root", "0"):
         malos.append("La última etapa del Dockerfile no define USER no root")
+    # Nombres de etapas internas ("FROM x AS nombre"): "FROM nombre" no es una imagen externa
+    internas = {lineas[i].split()[3].lower() for i in etapas if len(lineas[i].split()) >= 4 and lineas[i].split()[2].upper() == "AS"}
     for i in etapas:
         imagen = lineas[i].split()[1]
+        if imagen.lower() in internas:
+            continue
         if ":" not in imagen or imagen.endswith(":latest"):
             malos.append(f"Imagen base sin versión fija: {imagen}")
     return malos
