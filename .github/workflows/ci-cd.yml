@@ -91,7 +91,7 @@ jobs:
         id: sca
         continue-on-error: true   # el bloqueo se aplica en el último paso, después de guardar reportes
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           snyk test --severity-threshold=high \
             --json-file-output=snyk-report.json \
             --sarif-file-output=snyk-sca.sarif
@@ -173,7 +173,7 @@ jobs:
 
       - name: Build and test (pruebas + reporte JaCoCo + cobertura mínima 70 %)
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw clean verify -B -ntp
 
       - name: Publicar resultados de pruebas
@@ -281,7 +281,7 @@ jobs:
           # Por defecto SonarCloud crea el proyecto como <owner>_<repo> en la organización <owner>
           KEY="${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_${REPO}}"
           ORG="${SONAR_ORGANIZATION:-$OWNER}"
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw -B -ntp verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             -Dsonar.projectKey="$KEY" \
             -Dsonar.organization="$ORG" \
@@ -460,7 +460,7 @@ jobs:
 
       - name: Package application
         run: |
-          chmod +x mvnw
+          bash scripts/preparar-maven.sh   # descarga Maven con reintentos
           ./mvnw clean package -DskipTests -B -ntp   # Empaqueta sin volver a ejecutar pruebas
 
       - name: Upload JAR artifact
