@@ -124,11 +124,11 @@ jobs:
               # Mismo CLI de Snyk que el pipeline principal: versión fija y checksum verificado
               curl --proto "=https" --tlsv1.2 -fsSL -o snyk https://static.snyk.io/cli/v1.1308.3/snyk-linux
               echo "5f323f45885341ea1473639859271925912ece82a2f77bc146bb4468f9838840  snyk" | sha256sum -c -
-              chmod +x snyk && chmod +x mvnw
+              chmod +x snyk && bash scripts/preparar-maven.sh
               ./snyk auth "$SNYK_TOKEN" > /dev/null
               ./snyk test --severity-threshold=high ;;
             prueba-fallida|cobertura-baja)
-              chmod +x mvnw && ./mvnw -B -ntp clean verify ;;
+              bash scripts/preparar-maven.sh && ./mvnw -B -ntp clean verify ;;
             *)
               pip install --quiet --only-binary :all: --require-hashes -r scripts/requirements-auditoria.txt
               python3 scripts/auditoria_cumplimiento.py --salida reporte ;;

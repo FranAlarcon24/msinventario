@@ -185,7 +185,7 @@ En cada push a `main`, después de publicar la imagen:
 2. Descarga la imagen recién publicada (`ghcr.io/<dueño>/msinventario:sha-<commit>`) y la carga en el clúster.
 3. Instala `metrics-server` para que funcione el HPA.
 4. Fija la imagen exacta en `kustomization.yaml`, anota el Deployment con el commit y la ejecución (`kubernetes.io/change-cause`) y aplica los manifiestos.
-5. Espera el *rollout*, ejecuta una prueba de humo a través del Service y escala a 3 réplicas para comprobar la escalabilidad.
+5. Espera el *rollout*, ejecuta las pruebas de aceptación a través del Service y escala a 3 réplicas para comprobar la escalabilidad.
 6. Publica el estado del clúster y el historial de despliegues en el resumen, y guarda el manifiesto aplicado como artefacto (`manifiesto-k8s`).
 
 ### Ejecución local (opcional)
