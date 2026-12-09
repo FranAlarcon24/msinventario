@@ -1,9 +1,20 @@
 # msinventario
 
-**Asignatura:** DOY0101 – Ingeniería DevOps · **Evaluación Parcial N°3 – Observabilidad y entornos reales en DevOps**
+**Asignatura:** DOY0101 – Ingeniería DevOps · **Evaluación Final Transversal** (incluye las Evaluaciones Parciales 1, 2 y 3)
 **Integrantes:** Francisca Alarcón · Jaime Barrales
 
 Microservicio REST de inventario de productos (Java 17 + Spring Boot 4) con un pipeline CI/CD en GitHub Actions que incorpora observabilidad, métricas de calidad y políticas de cumplimiento automatizadas.
+
+## Examen Final Transversal: gobernanza del repositorio
+
+| Tema | Responsable | Indicadores | Documento |
+|---|---|---|---|
+| Estrategia de ramas (Git Flow simplificado), propósito de cada rama, comandos y trazabilidad | Francisca Alarcón | IE1 · IE2 · IE3 | [docs/ESTRATEGIA-RAMAS.md](docs/ESTRATEGIA-RAMAS.md) |
+| Convenciones de commits, ramas y Pull Requests; flujo ágil y DoD | Francisca Alarcón | IE5 | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Aprobación manual para desplegar en `production` y `nube`; rulesets de `main` y `develop` | Francisca Alarcón | IE13 | [CONTRIBUTING.md § Gobernanza](CONTRIBUTING.md#5-gobernanza-automatizada) |
+| Pruebas dentro del contenedor, Docker Hub, trigger en `develop`, pruebas de aceptación | Jaime Barrales | IE6 · IE7 · IE9 · IE13 | Secciones del pipeline más abajo |
+
+Ramas: `main` (producción) · `develop` (integración, despliega en staging) · `feature/*` · `hotfix/*`. Versiones en [Tags](https://github.com/FranAlarcon24/msinventario/tags).
 
 ## Entrega EP3
 
