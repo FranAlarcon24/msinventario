@@ -107,6 +107,26 @@ class ProductoControllerTest {
     }
 
     @Test
+    @DisplayName("Caso crítico: POST sin stock responde 400 y no llama al servicio (hotfix #22)")
+    void crearSinStock() throws Exception {
+        mvc.perform(post("/api/productos")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"nombre":"Aceite","precio":9990}
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/productos")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"nombre":"Aceite","stock":null,"precio":9990}
+                                """))
+                .andExpect(status().isBadRequest());
+
+        verify(service, never()).crear(any());
+    }
+
+    @Test
     @DisplayName("DELETE existente responde 204")
     void eliminar() throws Exception {
         mvc.perform(delete("/api/productos/1"))
